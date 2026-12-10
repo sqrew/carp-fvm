@@ -1,0 +1,309 @@
+;; =============================================================================
+;; carp-fvm / fvm_ale.carp
+;; Arbitrary Lagrangian-Eulerian (`ALE`) Co-Moving 3D Multiphase Fluid Parcel
+;;   - Backed by Carp-managed `(Array Byte)` (`100%` `--log-memory` tracked!)
+;;   - Incompressible Pressure-Projected Splash, Surface Tension, Water+Magma
+;;     Boiling/Quenching, Two-Parcel Coalescence, & Splash Droplet Pinch-Off!
+;;   - Packs active `[0..32)^3` fluid/steam + `temp_q7` directly into `[16..48)^3`
+;;     of a `64^3` `PyramidBlas64` (`0` extra WebGPU storage buffers!)
+;; =============================================================================
+
+(relative-include "fvm_ale.h")
+
+(use Double)
+(use Vector3)
+
+(deftemplate cfvm-ale-sizeof (Fn [] Int)
+  "int $NAME(void)"
+  "$DECL { return (int)sizeof(CfvmAleState); }")
+
+(deftemplate cfvm-ale-clear-c (Fn [(Ptr Byte)] ())
+  "void $NAME(uint8_t* p)"
+  "$DECL { cfvm_ale_clear((CfvmAleState*)p); }")
+
+(deftemplate cfvm-ale-clear-solids-c (Fn [(Ptr Byte)] ())
+  "void $NAME(uint8_t* p)"
+  "$DECL { cfvm_ale_clear_solids((CfvmAleState*)p); }")
+
+(deftemplate cfvm-ale-mark-solid-c (Fn [(Ptr Byte) Int Int Int Int Int Int] ())
+  "void $NAME(uint8_t* p, int x0, int y0, int z0, int x1, int y1, int z1)"
+  "$DECL { cfvm_ale_mark_solid_box((CfvmAleState*)p, x0, y0, z0, x1, y1, z1); }")
+
+(deftemplate cfvm-ale-stamp-c (Fn [(Ptr Byte) Double Double Double Double Int Double Double Double Double] ())
+  "void $NAME(uint8_t* p, double cx, double cy, double cz, double r, int mk, double tk, double ux, double uy, double uz)"
+  "$DECL { cfvm_ale_stamp_sphere((CfvmAleState*)p, (float)cx, (float)cy, (float)cz, (float)r, mk, (float)tk, (float)ux, (float)uy, (float)uz); }")
+
+(deftemplate cfvm-ale-heat-c (Fn [(Ptr Byte) Double Double Double Double Double] ())
+  "void $NAME(uint8_t* p, double cx, double cy, double cz, double r, double dtk)"
+  "$DECL { cfvm_ale_heat_sphere((CfvmAleState*)p, (float)cx, (float)cy, (float)cz, (float)r, (float)dtk); }")
+
+(deftemplate cfvm-ale-add-vel-c (Fn [(Ptr Byte) Double Double Double] ())
+  "void $NAME(uint8_t* p, double dux, double duy, double duz)"
+  "$DECL { cfvm_ale_add_velocity((CfvmAleState*)p, (float)dux, (float)duy, (float)duz); }")
+
+(deftemplate cfvm-ale-step-c (Fn [(Ptr Byte) Double Double Double Double Double (Ptr Int)] ())
+  "void $NAME(uint8_t* p, double dt, double gx, double gy, double gz, double st, int* out_sh)"
+  "$DECL { cfvm_ale_step((CfvmAleState*)p, (float)dt, (float)gx, (float)gy, (float)gz, (float)st, out_sh); }")
+
+(deftemplate cfvm-ale-touch-c (Fn [(Ptr Byte) Double Double Double Double
+                                   (Ptr Byte) Double Double Double Double Double] Int)
+  "int $NAME(uint8_t* a, double pax, double pay, double paz, double vsa,
+             uint8_t* b, double pbx, double pby, double pbz, double vsb, double tc)"
+  "$DECL { return cfvm_ale_parcels_touch((const CfvmAleState*)a, pax, pay, paz, vsa, (const CfvmAleState*)b, pbx, pby, pbz, vsb, tc); }")
+
+(deftemplate cfvm-ale-coalesce-c (Fn [(Ptr Byte) (Ptr Double) (Ptr Double) Double
+                                      (Ptr Byte) (Ptr Double) (Ptr Double) Double
+                                      (Ptr Byte) (Ptr Double) (Ptr Double) (Ptr Double)] ())
+  "void $NAME(uint8_t* a, double* pa, double* va, double vsa,
+              uint8_t* b, double* pb, double* vb, double vsb,
+              uint8_t* dst, double* op, double* ov, double* ovs)"
+  "$DECL { cfvm_ale_coalesce((const CfvmAleState*)a, pa, va, vsa, (const CfvmAleState*)b, pb, vb, vsb, (CfvmAleState*)dst, op, ov, ovs); }")
+
+(deftemplate cfvm-ale-pinchoff-c (Fn [(Ptr Byte) (Ptr Byte) (Ptr Double) (Ptr Double)] Int)
+  "int $NAME(uint8_t* par, uint8_t* ch, double* off_c, double* vel_c)"
+  "$DECL { return cfvm_ale_extract_detached_droplet((CfvmAleState*)par, (CfvmAleState*)ch, off_c, vel_c); }")
+
+(deftemplate cfvm-ale-packed-vox-c (Fn [(Ptr Byte) Int Int Int] Uint32)
+  "uint32_t $NAME(uint8_t* p, int x, int y, int z)"
+  "$DECL { return cfvm_ale_packed_voxel((const CfvmAleState*)p, x, y, z); }")
+
+(deftemplate cfvm-ale-stats-c (Fn [(Ptr Byte) (Ptr Double) (Ptr Int)] ())
+  "void $NAME(uint8_t* p, double* out_f, int* out_b)"
+  "$DECL {
+      const CfvmAleState* s = (const CfvmAleState*)p;
+      out_f[0] = (double)s->total_water;
+      out_f[1] = (double)s->total_magma;
+      out_f[2] = (double)s->total_steam;
+      out_f[3] = (double)s->frozen_crust_mass;
+      out_f[4] = (double)s->frozen_crust_cell[0];
+      out_f[5] = (double)s->frozen_crust_cell[1];
+      out_f[6] = (double)s->frozen_crust_cell[2];
+      out_f[7] = (double)s->wall_imp[0];
+      out_f[8] = (double)s->wall_imp[1];
+      out_f[9] = (double)s->wall_imp[2];
+      for (int k = 0; k < 3; k++) {
+          out_b[k]     = s->occ_min[k];
+          out_b[k + 3] = s->occ_max[k];
+      }
+  }")
+
+(deftemplate cfvm-byte-arr-ptr (Fn [(Ref (Array Byte))] (Ptr Byte))
+  "uint8_t* $NAME(Array* a)"
+  "$DECL { return (uint8_t*)a->data; }")
+
+(deftemplate cfvm-set-solid-temp-word (Fn [Uint32 Double] Uint32)
+  "uint32_t $NAME(uint32_t raw_w, double tk)"
+  "$DECL { return cfvm_set_solid_voxel_temp(raw_w, (float)tk); }")
+
+(deftemplate cfvm-get-voxel-temp-k (Fn [Uint32] Double)
+  "double $NAME(uint32_t raw_w)"
+  "$DECL { return (double)cfvm_get_voxel_temp_k(raw_w); }")
+
+(deftemplate cfvm-pack-solid-sdf-word (Fn [Int Double Double] Uint32)
+  "uint32_t $NAME(int mat_id, double d_vox, double tk)"
+  "$DECL { return cfvm_pack_solid_sdf_voxel((uint32_t)mat_id, (float)d_vox, (float)tk); }")
+
+(deftemplate cfvm-get-voxel-sdf (Fn [Uint32] Double)
+  "double $NAME(uint32_t raw_w)"
+  "$DECL { return (double)cfvm_decode_sdf_q8(raw_w); }")
+
+(deftemplate cfvm-voxel-inside-sdf? (Fn [Uint32] Bool)
+  "bool $NAME(uint32_t raw_w)"
+  "$DECL { uint32_t q = (raw_w >> 8u) & 0xFFu; return (raw_w != 0u) && (q <= 128u); }")
+
+;; Fluid substance tags for `stamp-sphere!`
+(def FVM_ALE_WATER 0)
+(def FVM_ALE_MAGMA 1)
+(def FVM_ALE_STEAM 2)
+
+(deftype FvmAleGrid [
+  mem (Array Byte)
+])
+
+(defmodule FvmAleGrid
+  (defn new []
+    (let [zb  (Byte.from-int 0)
+          buf (Array.replicate (cfvm-ale-sizeof) &zb)]
+      (do
+        (cfvm-ale-clear-c (cfvm-byte-arr-ptr &buf))
+        (FvmAleGrid.init buf))))
+
+  (defn clear! [g]
+    (cfvm-ale-clear-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))))
+
+  (defn clear-solids! [g]
+    (cfvm-ale-clear-solids-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))))
+
+  (defn mark-solid-box! [g x0 y0 z0 x1 y1 z1]
+    (cfvm-ale-mark-solid-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g)) x0 y0 z0 x1 y1 z1))
+
+  (defn stamp-sphere! [g cx cy cz rad-cells mat-kind temp-k vel-cells]
+    (cfvm-ale-stamp-c
+      (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+      cx cy cz rad-cells mat-kind temp-k
+      @(Vector3.x vel-cells) @(Vector3.y vel-cells) @(Vector3.z vel-cells)))
+
+  (defn heat-sphere! [g cx cy cz rad-cells delta-temp-k]
+    (cfvm-ale-heat-c
+      (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+      cx cy cz rad-cells delta-temp-k))
+
+  (defn add-velocity! [g dv-cells]
+    (cfvm-ale-add-vel-c
+      (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+      @(Vector3.x dv-cells) @(Vector3.y dv-cells) @(Vector3.z dv-cells)))
+
+  ;; Returns `[min_x, min_y, min_z, max_x, max_y, max_z]` of occupied `[0..31]` fluid cells
+  (defn occupied-bounds [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (cfvm-ale-stats-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+                          (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        bd)))
+
+  ;; Step fluid continuum & return integer-cell CoM recentering shift `(Vector3 Double)` in cells
+  (defn step! [g dt grav-cells surface-tension]
+    (let [sh [0 0 0]]
+      (do
+        (cfvm-ale-step-c
+          (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+          dt
+          @(Vector3.x grav-cells) @(Vector3.y grav-cells) @(Vector3.z grav-cells)
+          surface-tension
+          (cblas-int-arr-ptr &sh))
+        (Vector3.init (Double.from-int @(Array.unsafe-nth &sh 0))
+                      (Double.from-int @(Array.unsafe-nth &sh 1))
+                      (Double.from-int @(Array.unsafe-nth &sh 2))))))
+
+  (defn total-mass [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (cfvm-ale-stats-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+                          (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (+ @(Array.unsafe-nth &st 0) (+ @(Array.unsafe-nth &st 1) @(Array.unsafe-nth &st 2))))))
+
+  (defn channel-masses [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (cfvm-ale-stats-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+                          (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (Vector3.init @(Array.unsafe-nth &st 0)
+                      @(Array.unsafe-nth &st 1)
+                      @(Array.unsafe-nth &st 2)))))
+
+  ;; Returns `[crust_mass, cell_x, cell_y, cell_z, wall_imp_x, wall_imp_y, wall_imp_z]`
+  (defn step-feedback [g]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (cfvm-ale-stats-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+                          (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        [@(Array.unsafe-nth &st 3)
+         @(Array.unsafe-nth &st 4) @(Array.unsafe-nth &st 5) @(Array.unsafe-nth &st 6)
+         @(Array.unsafe-nth &st 7) @(Array.unsafe-nth &st 8) @(Array.unsafe-nth &st 9)])))
+
+  ;; Half-diagonal radius in world/pocket meters of the occupied fluid region
+  (defn occupied-half-diag [g vs]
+    (let [st (Array.replicate 10 &0.0)
+          bd (Array.replicate 6 &0)]
+      (do
+        (cfvm-ale-stats-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+                          (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (let [dx (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 3) @(Array.unsafe-nth &bd 0)) 2)))
+              dy (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 4) @(Array.unsafe-nth &bd 1)) 2)))
+              dz (Double.from-int (max 2 (+ (- @(Array.unsafe-nth &bd 5) @(Array.unsafe-nth &bd 2)) 2)))]
+          (* (* 0.55 vs) (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))))))))
+
+  (defn parcels-touch? [ga pos-a vs-a gb pos-b vs-b touch-cells]
+    (/= (cfvm-ale-touch-c
+          (cfvm-byte-arr-ptr (FvmAleGrid.mem ga))
+          @(Vector3.x pos-a) @(Vector3.y pos-a) @(Vector3.z pos-a) vs-a
+          (cfvm-byte-arr-ptr (FvmAleGrid.mem gb))
+          @(Vector3.x pos-b) @(Vector3.y pos-b) @(Vector3.z pos-b) vs-b
+          touch-cells)
+        0))
+
+  ;; Coalesce `ga` + `gb` into `dst`, writing `[pos_x, pos_y, pos_z, vel_x, vel_y, vel_z, merged_vs]` into `out7`
+  (defn coalesce! [ga pos-a vel-a vs-a gb pos-b vel-b vs-b dst out7]
+    (let [pa  [@(Vector3.x pos-a) @(Vector3.y pos-a) @(Vector3.z pos-a)]
+          va  [@(Vector3.x vel-a) @(Vector3.y vel-a) @(Vector3.z vel-a)]
+          pb  [@(Vector3.x pos-b) @(Vector3.y pos-b) @(Vector3.z pos-b)]
+          vb  [@(Vector3.x vel-b) @(Vector3.y vel-b) @(Vector3.z vel-b)]
+          op  [0.0 0.0 0.0]
+          ov  [0.0 0.0 0.0]
+          ovs [vs-a]]
+      (do
+        (cfvm-ale-coalesce-c
+          (cfvm-byte-arr-ptr (FvmAleGrid.mem ga)) (cblas-dbl-arr-ptr &pa) (cblas-dbl-arr-ptr &va) vs-a
+          (cfvm-byte-arr-ptr (FvmAleGrid.mem gb)) (cblas-dbl-arr-ptr &pb) (cblas-dbl-arr-ptr &vb) vs-b
+          (cfvm-byte-arr-ptr (FvmAleGrid.mem dst))
+          (cblas-dbl-arr-ptr &op) (cblas-dbl-arr-ptr &ov) (cblas-dbl-arr-ptr &ovs))
+        (while (> (Array.length out7) 0) (ignore (Array.pop-back! out7)))
+        (Array.push-back! out7 @(Array.unsafe-nth &op 0))
+        (Array.push-back! out7 @(Array.unsafe-nth &op 1))
+        (Array.push-back! out7 @(Array.unsafe-nth &op 2))
+        (Array.push-back! out7 @(Array.unsafe-nth &ov 0))
+        (Array.push-back! out7 @(Array.unsafe-nth &ov 1))
+        (Array.push-back! out7 @(Array.unsafe-nth &ov 2))
+        (Array.push-back! out7 @(Array.unsafe-nth &ovs 0)))))
+
+  ;; Try splash pinch-off: if a detached droplet exists, fills `child-out`, writes
+  ;; `[off_cx, off_cy, off_cz, vel_cx, vel_cy, vel_cz]` (in cells and cells/s) into `out6`, and returns `true`!
+  (defn extract-detached-droplet! [parent child-out out6]
+    (let [oc [0.0 0.0 0.0]
+          vc [0.0 0.0 0.0]
+          ok (cfvm-ale-pinchoff-c
+               (cfvm-byte-arr-ptr (FvmAleGrid.mem parent))
+               (cfvm-byte-arr-ptr (FvmAleGrid.mem child-out))
+               (cblas-dbl-arr-ptr &oc)
+               (cblas-dbl-arr-ptr &vc))]
+      (if (= ok 0)
+        false
+        (do
+          (while (> (Array.length out6) 0) (ignore (Array.pop-back! out6)))
+          (Array.push-back! out6 @(Array.unsafe-nth &oc 0))
+          (Array.push-back! out6 @(Array.unsafe-nth &oc 1))
+          (Array.push-back! out6 @(Array.unsafe-nth &oc 2))
+          (Array.push-back! out6 @(Array.unsafe-nth &vc 0))
+          (Array.push-back! out6 @(Array.unsafe-nth &vc 1))
+          (Array.push-back! out6 @(Array.unsafe-nth &vc 2))
+          true))))
+
+  ;; Materialize occupied `[0..32)^3` fluid/steam cells directly into `[16..48)^3` of a `64^3` `PyramidBlas64`
+  ;; (automatically folding uniform interior fluid bricks via `FOLD_BIT`!)
+  (defn sync-to-pyramid64! [g blas ring-pool]
+    (let [st  (Array.replicate 10 &0.0)
+          bd  (Array.replicate 6 &0)
+          ptr (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+          z   (Uint32.from-long 0l)]
+      (do
+        (PyramidBlas64.clear! blas ring-pool)
+        (cfvm-ale-stats-c ptr (cblas-dbl-arr-ptr &st) (cblas-int-arr-ptr &bd))
+        (let [x0 (max 0 (- @(Array.unsafe-nth &bd 0) 1))
+              x1 (min 31 (+ @(Array.unsafe-nth &bd 3) 1))
+              y0 (max 0 (- @(Array.unsafe-nth &bd 1) 1))
+              y1 (min 31 (+ @(Array.unsafe-nth &bd 4) 1))
+              z0 (max 0 (- @(Array.unsafe-nth &bd 2) 1))
+              z1 (min 31 (+ @(Array.unsafe-nth &bd 5) 1))]
+          (when (<= @(Array.unsafe-nth &bd 0) @(Array.unsafe-nth &bd 3))
+            (do
+              (for [az z0 (+ z1 1)]
+                (for [ay y0 (+ y1 1)]
+                  (for [ax x0 (+ x1 1)]
+                    (let [w (cfvm-ale-packed-vox-c ptr ax ay az)]
+                      (when (not (Uint32.= w z))
+                        (PyramidBlas64.set-u32!
+                          blas ring-pool
+                          (+ ax 16) (+ ay 16) (+ az 16)
+                          w (cfvm-voxel-inside-sdf? w) false))))))
+              (let [bx0 (/ (+ x0 16) 4) bx1 (/ (+ x1 16) 4)
+                    by0 (/ (+ y0 16) 4) by1 (/ (+ y1 16) 4)
+                    bz0 (/ (+ z0 16) 4) bz1 (/ (+ z1 16) 4)]
+                (for [bz bz0 (+ bz1 1)]
+                  (for [by by0 (+ by1 1)]
+                    (for [bx bx0 (+ bx1 1)]
+                      (ignore (PyramidBlas64.try-fold-or-free-brick! blas ring-pool bx by bz))))))))))))
+)

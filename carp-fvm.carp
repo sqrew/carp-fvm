@@ -1,0 +1,16 @@
+;; =============================================================================
+;; carp-fvm / carp-fvm.carp
+;; Conservative Finite-Volume, Cross-Scale Coupled-Field & 3D Cut-Cell Continuum CFD Library
+;;   - `fvm_lut.carp`            : Data-driven `FvmMaterialTable`, `FvmReactionTable`, `FvmThermalLink`
+;;   - `fvm_solver.carp`         : Decoupled `FvmCell`, `FvmMatter`, `FvmScalar`, `FvmSolver`
+;;   - `fvm_wgsl.carp`           : Data-driven WGSL `MAT_LUT` compiler & Dawn/Tint-strict codecs
+;;   - `fvm_continuum.carp`      : 3D Cut-Cell Navier-Stokes, 19-pt O(k^4) diffusion & 27-tap tent gather
+;;   - `fvm_continuum_wgsl.carp` : Dawn/Tint-strict WGSL compute generators for continuum CFD & transport
+;; =============================================================================
+
+(load "fvm_lut.carp")
+(load "fvm_solver.carp")
+(load "fvm_wgsl.carp")
+(load "fvm_continuum.carp")
+(load "fvm_continuum_wgsl.carp")
+(load "fvm_ale.carp")

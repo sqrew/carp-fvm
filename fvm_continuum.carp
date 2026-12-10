@@ -1,0 +1,298 @@
+;; =============================================================================
+;; carp-fvm / fvm_continuum.carp
+;; 3D Cut-Cell Continuum CFD, 19-Point O(k^4) Isotropic Advection-Diffusion &
+;; 27-Tap Partition-of-Unity Trilinear Tent Gather Reintegration (CPU Reference)
+;; =============================================================================
+
+(deftemplate cfvm-bake-cutcells (Fn [Int Double Int (Ptr Double) (Ptr Double) (Ptr Double)] ())
+  "void $NAME(int n, double h, int wm, double* sdf, double* a, double* ap)"
+  "$DECL { cfvm_bake_cutcells_c(n, h, wm, sdf, a, ap); }")
+
+(deftemplate cfvm-step-ns (Fn [Int Int Double Double Double Double Double
+                               (Ptr Double) (Ptr Double)
+                               (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)
+                               (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)] ())
+  "void $NAME(int n, int wm, double dt, double visc, double vk, double bk, double hd,
+              double* a, double* ap,
+              double* vxi, double* vyi, double* vzi, double* ti, double* pi,
+              double* vxo, double* vyo, double* vzo, double* to, double* po)"
+  "$DECL { cfvm_step_navier_stokes_c(n, wm, dt, visc, vk, bk, hd, a, ap, vxi, vyi, vzi, ti, pi, vxo, vyo, vzo, to, po); }")
+
+(deftemplate cfvm-step-advdiff (Fn [Int Double Int Double Double Double Double
+                                    (Ptr Double) (Ptr Double) (Ptr Double)
+                                    (Ptr Double) (Ptr Double) (Ptr Double)
+                                    (Ptr Double) (Ptr Double)] ())
+  "void $NAME(int n, double h, int wm, double dt, double dr, double as, double dec,
+              double* sdf, double* a, double* ap,
+              double* vx, double* vy, double* vz,
+              double* ci, double* co)"
+  "$DECL { cfvm_step_advection_diffusion_c(n, h, wm, dt, dr, as, dec, sdf, a, ap, vx, vy, vz, ci, co); }")
+
+(deftemplate cfvm-step-tent27 (Fn [Int Double Int Double
+                                   (Ptr Double) (Ptr Double)
+                                   (Ptr Double) (Ptr Double) (Ptr Double)
+                                   (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)] ())
+  "void $NAME(int n, double h, int wm, double dt,
+              double* sdf, double* a,
+              double* vx, double* vy, double* vz,
+              double* mi, double* dx, double* dy, double* dz, double* mo)"
+  "$DECL { cfvm_step_tent_gather_c(n, h, wm, dt, sdf, a, vx, vy, vz, mi, dx, dy, dz, mo); }")
+
+(deftemplate cfvm-rms-div (Fn [Int Int (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)] Double)
+  "double $NAME(int n, int wm, double* a, double* ap, double* vx, double* vy, double* vz)"
+  "$DECL { return cfvm_rms_divergence_c(n, wm, a, ap, vx, vy, vz); }")
+
+(deftemplate cfvm-max-vort (Fn [Int Int (Ptr Double) (Ptr Double) (Ptr Double) (Ptr Double)] Double)
+  "double $NAME(int n, int wm, double* a, double* vx, double* vy, double* vz)"
+  "$DECL { return cfvm_max_vorticity_c(n, wm, a, vx, vy, vz); }")
+
+(deftemplate cfvm-copy-dbl! (Fn [(Ptr Double) (Ptr Double) Int] ())
+  "void $NAME(double* dst, double* src, int cnt)"
+  "$DECL { if (cnt > 0) memcpy(dst, src, (size_t)cnt * sizeof(double)); }")
+
+;; Face aperture direction constants
+(def FVM_FACE_XP 0)
+(def FVM_FACE_XM 1)
+(def FVM_FACE_YP 2)
+(def FVM_FACE_YM 3)
+(def FVM_FACE_ZP 4)
+(def FVM_FACE_ZM 5)
+
+(deftype FvmContinuumGrid [
+  dim       Int
+  cell-h    Double
+  wall-mode Int            ;; 0 = periodic wrap, 1 = closed zero-penetration box walls
+  sdf       (Array Double) ;; N^3 signed distance (> 0 fluid, < 0 solid obstacle)
+  alpha     (Array Double) ;; N^3 cut-cell open volume porosity in [0, 1]
+  apertures (Array Double) ;; 6 * N^3 staggered face apertures [bxp, bxm, byp, bym, bzp, bzm]
+  vel-x     (Array Double)
+  vel-y     (Array Double)
+  vel-z     (Array Double)
+  temp      (Array Double)
+  pressure  (Array Double)
+  scalar    (Array Double)
+  scratch-a (Array Double)
+  scratch-b (Array Double)
+  scratch-c (Array Double)
+  scratch-d (Array Double)
+  scratch-e (Array Double)
+])
+
+(defmodule FvmContinuum
+  (defn idx [grid x y z]
+    (let [n @(FvmContinuumGrid.dim grid)]
+      (+ (* (+ (* z n) y) n) x)))
+
+  (defn bake-cutcells! [grid]
+    (cfvm-bake-cutcells
+      @(FvmContinuumGrid.dim grid)
+      @(FvmContinuumGrid.cell-h grid)
+      @(FvmContinuumGrid.wall-mode grid)
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.sdf grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.alpha grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.apertures grid))))
+
+  (defn new [requested-dim cell-h wall-mode]
+    (let [n    (if (> requested-dim 4) requested-dim 4)
+          h    (if (> cell-h 0.05) cell-h 1.0)
+          wm   (if (> wall-mode 0) 1 0)
+          tot  (* (* n n) n)
+          far  1000.0
+          one  1.0
+          zero 0.0
+          g    (FvmContinuumGrid.init
+                 n h wm
+                 (Array.replicate tot &far)
+                 (Array.replicate tot &one)
+                 (Array.replicate (* tot 6) &one)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero)
+                 (Array.replicate tot &zero))]
+      (do
+        (bake-cutcells! &g)
+        g)))
+
+  (defn alpha-at [grid x y z]
+    @(Array.unsafe-nth (FvmContinuumGrid.alpha grid) (idx grid x y z)))
+
+  ;; Small-cell capacity guard: `alpha_inv = 1.0 / max(0.14, alpha)`
+  (defn cap-inv-at [grid x y z]
+    (let [a (alpha-at grid x y z)]
+      (/ 1.0 (if (> a 0.14) a 0.14))))
+
+  (defn aperture-at [grid x y z face-dir]
+    @(Array.unsafe-nth (FvmContinuumGrid.apertures grid) (+ (* (idx grid x y z) 6) face-dir)))
+
+  ;; Carve a curved solid sphere obstacle (`sdf = |p - center| - radius < 0` inside) and rebake cut-cells
+  (defn add-sphere-obstacle! [grid cx cy cz radius]
+    (let [n @(FvmContinuumGrid.dim grid)
+          h @(FvmContinuumGrid.cell-h grid)]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x 0 n]
+              (let [px (* (+ (Double.from-int x) 0.5) h)
+                    py (* (+ (Double.from-int y) 0.5) h)
+                    pz (* (+ (Double.from-int z) 0.5) h)
+                    dx (- px cx)
+                    dy (- py cy)
+                    dz (- pz cz)
+                    sd (- (Double.sqrt (+ (* dx dx) (+ (* dy dy) (* dz dz)))) radius)
+                    i  (idx grid x y z)
+                    prev @(Array.unsafe-nth (FvmContinuumGrid.sdf grid) i)]
+                (when (< sd prev)
+                  (Array.aset! (FvmContinuumGrid.sdf grid) i sd))))))
+        (bake-cutcells! grid))))
+
+  ;; Stamp an impermeable planar solid SDF wall slab across `[lo-pos .. hi-pos]` along `axis` (0=X, 1=Y, 2=Z)
+  (defn add-slab-barrier! [grid axis lo-pos hi-pos]
+    (let [n   @(FvmContinuumGrid.dim grid)
+          h   @(FvmContinuumGrid.cell-h grid)
+          mid (* 0.5 (+ lo-pos hi-pos))
+          hw  (* 0.5 (- hi-pos lo-pos))]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x 0 n]
+              (let [c  (if (= axis 0) x (if (= axis 1) y z))
+                    p  (* (+ (Double.from-int c) 0.5) h)
+                    sd (- (Double.abs (- p mid)) hw)
+                    i  (idx grid x y z)
+                    prev @(Array.unsafe-nth (FvmContinuumGrid.sdf grid) i)]
+                (when (< sd prev)
+                  (Array.aset! (FvmContinuumGrid.sdf grid) i sd))))))
+        (bake-cutcells! grid))))
+
+  ;; Step 3D Cut-Cell Damped Artificial-Compressibility Navier-Stokes + Thermal Plume
+  ;; + 3D Fedkiw-Stam-Jensen Vorticity Confinement + Rayleigh-Benard Boussinesq Buoyancy
+  (defn step-navier-stokes! [grid dt visc vort-k buoy-k heat-diff]
+    (let [n   @(FvmContinuumGrid.dim grid)
+          tot (* (* n n) n)
+          vxi (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-x grid))
+          vyi (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-y grid))
+          vzi (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-z grid))
+          ti  (cblas-dbl-arr-ptr (FvmContinuumGrid.temp grid))
+          pi  (cblas-dbl-arr-ptr (FvmContinuumGrid.pressure grid))
+          vxo (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-a grid))
+          vyo (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-b grid))
+          vzo (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-c grid))
+          to  (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-d grid))
+          po  (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-e grid))]
+      (do
+        (cfvm-step-ns
+          n @(FvmContinuumGrid.wall-mode grid) dt visc vort-k buoy-k heat-diff
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.alpha grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.apertures grid))
+          vxi vyi vzi ti pi
+          vxo vyo vzo to po)
+        (cfvm-copy-dbl! vxi vxo tot)
+        (cfvm-copy-dbl! vyi vyo tot)
+        (cfvm-copy-dbl! vzi vzo tot)
+        (cfvm-copy-dbl! ti  to  tot)
+        (cfvm-copy-dbl! pi  po  tot))))
+
+  ;; Step 19-Point O(k^4)-Isotropic Convex Diffusion + Cut-Cell Zero-Seepage Advection-Diffusion
+  (defn step-advection-diffusion! [grid dt diff-rate adv-scale decay]
+    (let [n   @(FvmContinuumGrid.dim grid)
+          tot (* (* n n) n)
+          ci  (cblas-dbl-arr-ptr (FvmContinuumGrid.scalar grid))
+          co  (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-a grid))]
+      (do
+        (cfvm-step-advdiff
+          n @(FvmContinuumGrid.cell-h grid) @(FvmContinuumGrid.wall-mode grid)
+          dt diff-rate adv-scale decay
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.sdf grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.alpha grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.apertures grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-x grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-y grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-z grid))
+          ci co)
+        (cfvm-copy-dbl! ci co tot))))
+
+  ;; Step 27-Tap Partition-of-Unity Trilinear Tent Gather Reintegration (`0.000%` mass drift!)
+  (defn step-tent-gather! [grid dt]
+    (let [n   @(FvmContinuumGrid.dim grid)
+          tot (* (* n n) n)
+          mi  (cblas-dbl-arr-ptr (FvmContinuumGrid.scalar grid))
+          dx  (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-a grid))
+          dy  (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-b grid))
+          dz  (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-c grid))
+          mo  (cblas-dbl-arr-ptr (FvmContinuumGrid.scratch-d grid))]
+      (do
+        (cfvm-step-tent27
+          n @(FvmContinuumGrid.cell-h grid) @(FvmContinuumGrid.wall-mode grid) dt
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.sdf grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.alpha grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-x grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-y grid))
+          (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-z grid))
+          mi dx dy dz mo)
+        (cfvm-copy-dbl! mi mo tot))))
+
+  (defn total-scalar-mass [grid]
+    (let [sc  (FvmContinuumGrid.scalar grid)
+          tot (Array.length sc)
+          acc 0.0]
+      (do
+        (for [i 0 tot]
+          (set! acc (+ acc @(Array.unsafe-nth sc i))))
+        acc)))
+
+  (defn scalar-mass-in-x-range [grid x-lo x-hi]
+    (let [n   @(FvmContinuumGrid.dim grid)
+          lo  (Int.clamp 0 n x-lo)
+          hi  (Int.clamp lo n x-hi)
+          sc  (FvmContinuumGrid.scalar grid)
+          acc 0.0]
+      (do
+        (for [z 0 n]
+          (for [y 0 n]
+            (for [x lo hi]
+              (set! acc (+ acc @(Array.unsafe-nth sc (idx grid x y z)))))))
+        acc)))
+
+  (defn kinetic-energy [grid]
+    (let [al  (FvmContinuumGrid.alpha grid)
+          vx  (FvmContinuumGrid.vel-x grid)
+          vy  (FvmContinuumGrid.vel-y grid)
+          vz  (FvmContinuumGrid.vel-z grid)
+          tot (Array.length al)
+          ke  0.0]
+      (do
+        (for [i 0 tot]
+          (let [a @(Array.unsafe-nth al i)]
+            (when (> a 0.01)
+              (let [u @(Array.unsafe-nth vx i)
+                    v @(Array.unsafe-nth vy i)
+                    w @(Array.unsafe-nth vz i)]
+                (set! ke (+ ke (* 0.5 (* a (+ (* u u) (+ (* v v) (* w w)))))))))))
+        ke)))
+
+  (defn rms-divergence [grid]
+    (cfvm-rms-div
+      @(FvmContinuumGrid.dim grid)
+      @(FvmContinuumGrid.wall-mode grid)
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.alpha grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.apertures grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-x grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-y grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-z grid))))
+
+  (defn max-vorticity [grid]
+    (cfvm-max-vort
+      @(FvmContinuumGrid.dim grid)
+      @(FvmContinuumGrid.wall-mode grid)
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.alpha grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-x grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-y grid))
+      (cblas-dbl-arr-ptr (FvmContinuumGrid.vel-z grid))))
+)

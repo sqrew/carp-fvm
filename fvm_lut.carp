@@ -1,0 +1,112 @@
+;; =============================================================================
+;; carp-fvm / fvm_lut.carp
+;; Data-Driven Material & Reaction Registries + ECS Field-Coupling Component
+;; =============================================================================
+
+(load-once "../carp-tlas/carp-tlas.carp")
+(relative-include "fvm_bits.h")
+
+;; Phase slot constants (`0 = Solid`, `1 = Liquid`, `2 = Gas`)
+(def FVM_PHASE_SOL 0)
+(def FVM_PHASE_LIQ 1)
+(def FVM_PHASE_GAS 2)
+
+;; ECS component linking a Matter entity to an optional overlapping Heat TLAS instance
+;; (`heat-inst == -1` => entity ignores thermal phase transitions!)
+(deftype FvmThermalLink [
+  heat-inst       Int
+  ambient-temp-dk Int
+])
+
+(defmodule FvmThermalLink
+  (defn zero [] (FvmThermalLink.init -1 2930))
+  (implements zero FvmThermalLink.zero)
+)
+
+;; Packed 7-u32-per-material table (`[rho_sol, rho_liq, rho_gas, visc_q8, cond_q8, t_melt_dk, t_boil_dk]`)
+(deftype FvmMaterialTable [
+  words (Array Uint32)
+  count Int
+])
+
+(defmodule FvmMaterialTable
+  (defn- u32-z [] (Uint32.from-long 0l))
+
+  (defn new [max-materials]
+    (let [cap (if (> max-materials 16) max-materials 16)
+          buf (Array.replicate (* cap 7) &(u32-z))]
+      (FvmMaterialTable.init buf 1))) ;; 0 = vacuum
+
+  (defn set-material! [tbl mat-id rho-sol rho-liq rho-gas visc-q8 cond-q8 t-melt-dk t-boil-dk]
+    (when (>= mat-id 1)
+      (let [need (* (+ mat-id 1) 7)]
+        (do
+          (while (< (Array.length (FvmMaterialTable.words tbl)) need)
+            (Array.push-back! (FvmMaterialTable.words tbl) (u32-z)))
+          (let [b (* mat-id 7)
+                w (FvmMaterialTable.words tbl)]
+            (do
+              (Array.aset! w (+ b 0) (cslab-i2u rho-sol))
+              (Array.aset! w (+ b 1) (cslab-i2u rho-liq))
+              (Array.aset! w (+ b 2) (cslab-i2u rho-gas))
+              (Array.aset! w (+ b 3) (cslab-i2u visc-q8))
+              (Array.aset! w (+ b 4) (cslab-i2u cond-q8))
+              (Array.aset! w (+ b 5) (cslab-i2u t-melt-dk))
+              (Array.aset! w (+ b 6) (cslab-i2u t-boil-dk))
+              (when (>= mat-id @(FvmMaterialTable.count tbl))
+                (FvmMaterialTable.set-count! tbl (+ mat-id 1)))))))))
+
+  (defn t-melt-dk [tbl mat-id]
+    (if (and (> mat-id 0) (< mat-id @(FvmMaterialTable.count tbl)))
+      (cslab-u2i @(Array.unsafe-nth (FvmMaterialTable.words tbl) (+ (* mat-id 7) 5)))
+      65000))
+
+  (defn t-boil-dk [tbl mat-id]
+    (if (and (> mat-id 0) (< mat-id @(FvmMaterialTable.count tbl)))
+      (cslab-u2i @(Array.unsafe-nth (FvmMaterialTable.words tbl) (+ (* mat-id 7) 6)))
+      65000))
+
+  ;; Optional convenience starter set (1=Basalt, 2=H2O, 3=Oil, 4=Steel, 5=Acid, 6=Sodium, 7=Fire)
+  (defn register-alchemy-defaults! [tbl]
+    (do
+      (set-material! tbl 1 2900 2700  60  46  52 14500 32000) ;; Basalt / Magma
+      (set-material! tbl 2  917 1000   6 220  38  2730  3730) ;; Ice / Water / Steam
+      (set-material! tbl 3  880  820  14 176  22  2500  5700) ;; Oil
+      (set-material! tbl 4 7850 7200  90  70 232 17500 31000) ;; Steel
+      (set-material! tbl 5 1400 1220  24 224  44  2400  4100) ;; Acid
+      (set-material! tbl 6  970  930  12 190 175  3710 11560) ;; Sodium
+      (set-material! tbl 7  100  100   1 250  95     0     0))) ;; Fire / Plasma
+)
+
+;; Packed 8-Int-per-rule table (`[mat_a, phase_a, mat_b, phase_b, prod_mat, prod_phase, rate_q16, heat_delta_dk]`)
+(deftype FvmReactionTable [
+  words (Array Int)
+  count Int
+])
+
+(defmodule FvmReactionTable
+  (defn new []
+    (FvmReactionTable.init [] 0))
+
+  (defn add-rule! [tbl mat-a phase-a mat-b phase-b prod-mat prod-phase rate-q16 heat-delta-dk]
+    (let [w (FvmReactionTable.words tbl)]
+      (do
+        (Array.push-back! w mat-a)
+        (Array.push-back! w phase-a)
+        (Array.push-back! w mat-b)
+        (Array.push-back! w phase-b)
+        (Array.push-back! w prod-mat)
+        (Array.push-back! w prod-phase)
+        (Array.push-back! w rate-q16)
+        (Array.push-back! w heat-delta-dk)
+        (FvmReactionTable.set-count! tbl (+ @(FvmReactionTable.count tbl) 1)))))
+
+  (defn register-alchemy-defaults! [tbl]
+    (do
+      ;; Acid(liq=5) + Steel(sol=4) -> AcidFume(gas=5) + exothermic heat
+      (add-rule! tbl 5 FVM_PHASE_LIQ 4 FVM_PHASE_SOL 5 FVM_PHASE_GAS 2048  320)
+      ;; Acid(liq=5) + Basalt(sol=1) -> AcidFume(gas=5) + exothermic heat
+      (add-rule! tbl 5 FVM_PHASE_LIQ 1 FVM_PHASE_SOL 5 FVM_PHASE_GAS  512  240)
+      ;; Sodium(sol=6) + Water(liq=2) -> Fire(gas=7) + huge exothermic heat!
+      (add-rule! tbl 6 FVM_PHASE_SOL 2 FVM_PHASE_LIQ 7 FVM_PHASE_GAS 8192 9500)))
+)

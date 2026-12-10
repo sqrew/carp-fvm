@@ -1,0 +1,349 @@
+;; =============================================================================
+;; carp-fvm / test/fvm_test.carp
+;; `--log-memory` Verification Suite for `carp-fvm`:
+;;   1. Exact `Δ = 0` Scalar Field Diffusion + `FOLD_BIT` preservation
+;;   2. Cross-Scale `64^3` Matter + `16^3` Heat BLAS via `carp-tlas` + `carp-ecs-lite`
+;;   3. Isothermal Archimedes Oil/Water buoyancy swap + Acid/Steel reaction (`Δ = 0`)
+;;   4. 27-Tap Partition-of-Unity Trilinear Tent Gather mass conservation (`< 1e-10`)
+;;      across curved SDF sphere obstacles & closed box walls!
+;;   5. Cut-Cell Zero-Seepage SDF Barrier (`0.0` scalar leakage under advection + 19-pt diffusion!)
+;;   6. 3D Cut-Cell Navier-Stokes + Rayleigh-Benard Buoyancy + Vorticity Confinement circulation
+;;      & divergence damping!
+;;   7. Live Radeon RX 580 `WGPU.carp` compute pipeline compilation of all `FvmContinuumWGSL` kernels!
+;; =============================================================================
+
+(load "Test.carp")
+(load "WGPU.carp")
+(use Test)
+(load "../carp-fvm.carp")
+
+(use ECS)
+(use Double)
+(use Vector3)
+(use Quaternion)
+
+(ECS.defworld FvmTestWorld BlasRef TlasPlacement TlasLink FvmThermalLink)
+
+(defn assert-fvm-wgsl [ctx state wgsl label]
+  (match (WGPU.create-pipeline ctx wgsl "cs_main")
+    (Result.Error e)
+      (do
+        (IO.println &(String.concat &[@"WGSL error [" (String.copy label) @"]: " e]))
+        (Test.assert-true state false label))
+    (Result.Success pipe)
+      (do
+        (WGPU.free-pipeline pipe)
+        (Test.assert-true state true label))))
+
+(defn main []
+  (let [state (Test.State.init 0 0)]
+    (do
+      ;; -----------------------------------------------------------------------
+      ;; 1. Exact `Δ = 0` Conservative Scalar Field Diffusion (`16^3` Heat BLAS)
+      ;; -----------------------------------------------------------------------
+      (let [hpool (RingPool.new 64 128)
+            hblas (PyramidBlas64.new &hpool 16 1)]
+        (do
+          (PyramidBlas64.fill-uniform-folded! &hblas &hpool (cslab-i2u 2930))
+          (PyramidBlas64.set-u32! &hblas &hpool 8 8 8 (cslab-i2u 25000) false true)
+          (let [q0 (FvmScalar.total-quanta &hblas &hpool)]
+            (do
+              (for [step 0 12]
+                (FvmSolver.step-scalar-diffusion! &hblas &hpool 160))
+              (let [q1    (FvmScalar.total-quanta &hblas &hpool)
+                    t-cen (cslab-u2i (PyramidBlas64.get-u32 &hblas &hpool 8 8 8))
+                    t-nbr (cslab-u2i (PyramidBlas64.get-u32 &hblas &hpool 9 8 8))]
+                (do
+                  (set! state (Test.assert-equal &state q0 q1
+                                "Scalar diffusion preserves 100% exact total thermal energy (drift = 0)"))
+                  (set! state (Test.assert-true &state (and (< t-cen 25000) (> t-nbr 2930))
+                                "Scalar diffusion spreads heat from hot spike into neighbors"))
+                  (set! state (Test.assert-true &state (> (PyramidBlas64.folded-brick-count &hblas) 0)
+                                "Untouched ambient thermal bricks remain inline FOLD_BIT folded"))))
+              (PyramidBlas64.clear! &hblas &hpool)
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &hpool)
+                            "Heat RingPool cleanly emptied"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 2. Cross-Scale Coupled Matter (`64^3` @ 0.05m) + 4x-Coarser Heat (`16^3` @ 0.20m) via ECS + TLAS!
+      ;; -----------------------------------------------------------------------
+      (let [world (FvmTestWorld.new)
+            tlas  (TlasIndex.new 0.05)
+            mpool (RingPool.new 256 256)
+            hpool (RingPool.new 64  128)
+            mblas (PyramidBlas64.new &mpool 64 4)
+            hblas (PyramidBlas64.new &hpool 16 1)
+            mtbl  (FvmMaterialTable.new 16)
+            rtbl  (FvmReactionTable.new)
+            e-h   (FvmTestWorld.create-entity! &world)
+            e-m   (FvmTestWorld.create-entity! &world)
+            grav  (Vector3.init 0.0 -1.0 0.0)]
+        (do
+          (FvmMaterialTable.register-alchemy-defaults! &mtbl)
+          (FvmReactionTable.register-alchemy-defaults! &rtbl)
+
+          (ECS.add-component! &world &e-h (BlasRef.init 1 2))
+          (ECS.add-component! &world &e-h
+            (TlasPlacement.init (Vector3.init 0.0 0.0 0.0) (Quaternion.identity) 0.20 16 1 TLAS_LAYER_HEAT))
+          (ECS.add-component! &world &e-h (TlasLink.zero))
+
+          (ECS.add-component! &world &e-m (BlasRef.init 0 2))
+          (ECS.add-component! &world &e-m
+            (TlasPlacement.init (Vector3.init 0.0 0.0 0.0) (Quaternion.identity) 0.05 64 0 TLAS_LAYER_MATTER))
+          (ECS.add-component! &world &e-m (TlasLink.zero))
+
+          (ECS.query &world
+                     (ent (pl TlasPlacement) (lnk TlasLink))
+                     (let [eid  (cslab-u2i (ECS.Entity.id &ent))
+                           nlnk (TlasECS.sync-entity-placement! &tlas eid pl lnk)]
+                       (ECS.add-component! &world &ent nlnk)))
+
+          (let [lh (Maybe.unsafe-from (the (Maybe TlasLink) (ECS.get-component &world &e-h)))
+                lm (Maybe.unsafe-from (the (Maybe TlasLink) (ECS.get-component &world &e-m)))
+                ih @(TlasLink.inst-id &lh)
+                im @(TlasLink.inst-id &lm)]
+            (do
+              (ECS.add-component! &world &e-m (FvmThermalLink.init ih 2930))
+
+              (for [by 4 8]
+                (for [bx 4 8]
+                  (FvmMatter.set-folded-brick! &mblas &mpool bx by 6 1 false)))
+
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &mpool)
+                            "Solid Basalt wall starts 100% inline FOLD_BIT folded (0 Matter RingPool slots)"))
+              (set! state (Test.assert-equal &state 16 (PyramidBlas64.folded-brick-count &mblas)
+                            "16 folded solid Basalt bricks in Matter dir[]"))
+
+              (PyramidBlas64.fill-uniform-folded! &hblas &hpool (cslab-i2u 2930))
+              (for [hx 0 16]
+                (PyramidBlas64.set-u32! &hblas &hpool hx 4 6 (cslab-i2u (+ 3000 (* hx 500))) false true))
+
+              (let [mass-init (FvmMatter.total-quanta &mblas &mpool)]
+                (do
+                  (FvmSolver.step-coupled-matter!
+                    &tlas im &mblas &mpool
+                    true ih &hblas &hpool 2930
+                    &mtbl &rtbl &grav)
+
+                  (set! state (Test.assert-equal &state 0 (RingPool.live-count &mpool)
+                                "Sub-melting 300..1100 K gradient in Heat BLAS unfolds 0 solid Basalt bricks!"))
+                  (set! state (Test.assert-equal &state 16 (PyramidBlas64.folded-brick-count &mblas)
+                                "All 16 solid Basalt bricks remain FOLD_BIT folded under thermal gradient"))
+                  (set! state (Test.assert-equal &state mass-init (FvmMatter.total-quanta &mblas &mpool)
+                                "Zero mass drift under sub-melting thermal gradient"))
+
+                  (for [hz 5 8]
+                    (for [hy 3 6]
+                      (for [hx 3 6]
+                        (PyramidBlas64.set-u32! &hblas &hpool hx hy hz (cslab-i2u 19500) false true))))
+
+                  (for [step 0 6]
+                    (FvmSolver.step-coupled-matter!
+                      &tlas im &mblas &mpool
+                      true ih &hblas &hpool 2930
+                      &mtbl &rtbl &grav))
+
+                  (let [mass-after (FvmMatter.total-quanta &mblas &mpool)
+                        melted-c   (FvmMatter.get-cell &mblas &mpool 17 16 25)
+                        cold-fold  @(Array.unsafe-nth (PyramidBlas64.dir &mblas)
+                                                      (PyramidBlas64.brick-index &mblas 7 7 6))]
+                    (do
+                      (set! state (Test.assert-equal &state mass-init mass-after
+                                    "Cross-scale melting + magma gravity flow preserves exact 0-quanta mass drift"))
+                      (set! state (Test.assert-true &state (> @(FvmCell.liq-fill &melted-c) 0)
+                                    "1950 K coarse Heat pocket melts solid Basalt into liquid Magma"))
+                      (set! state (Test.assert-true &state (cblas-fold? cold-fold)
+                                    "Unheated corner brick (7,7,6) stays FOLD_BIT folded during melt!"))))))
+
+              (PyramidBlas64.clear! &mblas &mpool)
+              (PyramidBlas64.clear! &hblas &hpool)
+              (set! state (Test.assert-equal &state 0 (RingPool.live-count &mpool)
+                            "Matter RingPool freed cleanly"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 3. Isothermal Entity (`has-heat? = false`): Buoyancy Swap + ReactionTable (`Δ = 0`)
+      ;; -----------------------------------------------------------------------
+      (let [tlas  (TlasIndex.new 0.05)
+            mpool (RingPool.new 256 128)
+            mblas (PyramidBlas64.new &mpool 16 4)
+            mtbl  (FvmMaterialTable.new 16)
+            rtbl  (FvmReactionTable.new)
+            im    (TlasIndex.add! &tlas &(Vector3.init 0.0 0.0 0.0) &(Quaternion.identity) 0.10 16 0 TLAS_LAYER_MATTER 1)
+            grav  (Vector3.init 0.0 -1.0 0.0)]
+        (do
+          (FvmMaterialTable.register-alchemy-defaults! &mtbl)
+          (FvmReactionTable.register-alchemy-defaults! &rtbl)
+
+          (FvmMatter.set-cell! &mblas &mpool 6  3 6 &(FvmCell.init 1 0 0 65535 0     0) false)
+          (FvmMatter.set-cell! &mblas &mpool 6  4 6 &(FvmCell.init 0 3 0 0     65535 0) true)
+          (FvmMatter.set-cell! &mblas &mpool 6  5 6 &(FvmCell.init 0 2 0 0     65535 0) true)
+          (FvmMatter.set-cell! &mblas &mpool 10 3 6 &(FvmCell.init 1 0 0 65535 0     0) false)
+          (FvmMatter.set-cell! &mblas &mpool 10 4 6 &(FvmCell.init 4 5 0 30000 30000 0) true)
+
+          (let [q0 (FvmMatter.total-quanta &mblas &mpool)]
+            (do
+              (for [s 0 4]
+                (FvmSolver.step-coupled-matter!
+                  &tlas im &mblas &mpool
+                  false -1 &mblas &mpool 2930
+                  &mtbl &rtbl &grav))
+              (let [q1    (FvmMatter.total-quanta &mblas &mpool)
+                    c-bot (FvmMatter.get-cell &mblas &mpool 6 4 6)
+                    c-top (FvmMatter.get-cell &mblas &mpool 6 5 6)
+                    c-rxn (FvmMatter.get-cell &mblas &mpool 10 4 6)]
+                (do
+                  (set! state (Test.assert-equal &state q0 q1
+                                "Isothermal buoyancy + Acid/Steel reaction preserves exact 0-quanta mass drift"))
+                  (set! state (Test.assert-equal &state 2 @(FvmCell.liq-mat &c-bot)
+                                "Heavier Water sinks below lighter Oil (y=4 now holds Water)"))
+                  (set! state (Test.assert-equal &state 3 @(FvmCell.liq-mat &c-top)
+                                "Lighter Oil floats above Water (y=5 now holds Oil)"))
+                  (set! state (Test.assert-true &state (< @(FvmCell.sol-fill &c-rxn) 30000)
+                                "Acid dissolves Solid Steel into corrosive gas via FvmReactionTable"))))))
+
+          (let [lut-wgsl   (FvmWGSL.compile-material-lut-wgsl &mtbl)
+                codec-wgsl (FvmWGSL.decoupled-cell-codec-wgsl)]
+            (do
+              (set! state (Test.assert-true &state (> (String.length &lut-wgsl) 300)
+                            "FvmWGSL compiles FvmMaterialTable into WGSL switch LUT"))
+              (set! state (Test.assert-true &state (> (String.length &codec-wgsl) 300)
+                            "FvmWGSL emits decoupled cell codec WGSL"))))
+
+          (PyramidBlas64.clear! &mblas &mpool)
+          (set! state (Test.assert-equal &state 0 (RingPool.live-count &mpool)
+                        "Isothermal Matter RingPool freed cleanly"))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 4. Proof (a): 27-Tap Trilinear Tent Gather Conserves Mass to `< 1e-10`
+      ;;    across a Curved Solid Sphere Obstacle + Closed Box Walls!
+      ;; -----------------------------------------------------------------------
+      (let [grid (FvmContinuum.new 16 1.0 1)] ;; 16^3 closed box (`wall_mode = 1`)
+        (do
+          (FvmContinuum.add-sphere-obstacle! &grid 8.0 8.0 8.0 3.4)
+          ;; Impose a swirling 3D sub-voxel velocity field + radial impingement against the curved sphere & walls!
+          (for [z 0 16]
+            (for [y 0 16]
+              (for [x 0 16]
+                (let [i  (FvmContinuum.idx &grid x y z)
+                      a  (FvmContinuum.alpha-at &grid x y z)
+                      dx (- (+ (Double.from-int x) 0.5) 8.0)
+                      dy (- (+ (Double.from-int y) 0.5) 8.0)
+                      dz (- (+ (Double.from-int z) 0.5) 8.0)]
+                  (do
+                    (Array.aset! (FvmContinuumGrid.vel-x &grid) i (+ (* -0.09 dy) (* -0.04 dx)))
+                    (Array.aset! (FvmContinuumGrid.vel-y &grid) i (+ (*  0.09 dx) (*  0.03 dz)))
+                    (Array.aset! (FvmContinuumGrid.vel-z &grid) i (- (*  0.06 (- 8.0 (+ (Double.from-int z) 0.5))) (* 0.02 dy)))
+                    (when (and (> a 0.01) (< x 7))
+                      (Array.aset! (FvmContinuumGrid.scalar &grid) i (+ 1.25 (* 0.1 (Double.from-int y))))))))))
+          (let [m0 (FvmContinuum.total-scalar-mass &grid)]
+            (do
+              (for [step 0 25]
+                (FvmContinuum.step-tent-gather! &grid 0.65))
+              (let [m1    (FvmContinuum.total-scalar-mass &grid)
+                    drift (Double.abs (- m1 m0))
+                    m-rhs (FvmContinuum.scalar-mass-in-x-range &grid 7 16)]
+                (do
+                  (set! state (Test.assert-true &state (> m0 50.0)
+                                "27-tap tent gather initialized non-trivial scalar cloud"))
+                  (set! state (Test.assert-true &state (> m-rhs 1.0)
+                                "27-tap tent gather actively swirls scalar cloud around curved SDF sphere"))
+                  (set! state (Test.assert-true &state (< drift 0.0000000001)
+                                "27-tap tent gather conserves total mass to < 1e-10 across curved sphere & box walls!"))))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 5. Proof (b): Cut-Cell Apertures Block 100% of Scalar Seepage (`0.0` leakage!)
+      ;;    across a Solid Impermeable SDF Wall Slab under Advection + 19-Pt Diffusion
+      ;; -----------------------------------------------------------------------
+      (let [grid (FvmContinuum.new 16 1.0 1)]
+        (do
+          ;; Solid SDF barrier slab spanning X in [7.0 .. 9.0] (cells x=7 and x=8 completely solid)
+          (FvmContinuum.add-slab-barrier! &grid 0 7.0 9.0)
+          (set! state (Test.assert-true &state (= 0.0 (FvmContinuum.aperture-at &grid 6 8 8 FVM_FACE_XP))
+                        "Cut-cell +X aperture into SDF wall slab is exact 0.0"))
+          (set! state (Test.assert-true &state (< (Double.abs (- (FvmContinuum.cap-inv-at &grid 7 8 8) (/ 1.0 0.14))) 0.000001)
+                        "Small-cell capacity guard enforces alpha_inv = 1 / max(0.14, alpha)"))
+          ;; Fill left chamber (x = 0..6) with high scalar concentration and drive flow +X into the wall!
+          (for [z 0 16]
+            (for [y 0 16]
+              (for [x 0 16]
+                (let [i (FvmContinuum.idx &grid x y z)]
+                  (do
+                    (Array.aset! (FvmContinuumGrid.vel-x &grid) i 0.45)
+                    (when (< x 7)
+                      (Array.aset! (FvmContinuumGrid.scalar &grid) i 5.0)))))))
+          (for [step 0 30]
+            (FvmContinuum.step-advection-diffusion! &grid 0.5 0.45 0.52 1.0))
+          (let [leak-wall  (FvmContinuum.scalar-mass-in-x-range &grid 7 9)
+                leak-right (FvmContinuum.scalar-mass-in-x-range &grid 9 16)
+                left-rem   (FvmContinuum.scalar-mass-in-x-range &grid 0 7)]
+            (do
+              (set! state (Test.assert-true &state (> left-rem 100.0)
+                            "Left chamber retains concentrated scalar field"))
+              (set! state (Test.assert-true &state (= 0.0 leak-wall)
+                            "Zero scalar mass inside solid SDF barrier cells (0.0)"))
+              (set! state (Test.assert-true &state (= 0.0 leak-right)
+                            "Cut-cell apertures block 100% of scalar seepage into right chamber (exact 0.0 leakage!)"))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 6. Proof (c): 3D Cut-Cell Navier-Stokes + Rayleigh-Benard Buoyancy + Vorticity
+      ;;    Confinement Develops Circulation & Damps Velocity Divergence!
+      ;; -----------------------------------------------------------------------
+      (let [grid (FvmContinuum.new 16 1.0 1)]
+        (do
+          (FvmContinuum.add-sphere-obstacle! &grid 8.0 10.0 8.0 2.2)
+          ;; Seed a domain-wide compressible 3D velocity mode (`div0 > 0.12`) plus a smooth
+          ;; bottom hydrothermal thermal plume (`y = 1..4`) to test divergence damping AND buoyant circulation!
+          (for [z 0 16]
+            (for [y 0 16]
+              (for [x 0 16]
+                (let [i  (FvmContinuum.idx &grid x y z)
+                      a  (FvmContinuum.alpha-at &grid x y z)
+                      fx (* 0.3926990817 (Double.from-int x))
+                      fz (* 0.3926990817 (Double.from-int z))]
+                  (when (> a 0.01)
+                    (do
+                      (Array.aset! (FvmContinuumGrid.vel-x &grid) i (* 0.32 (Double.sin fx)))
+                      (Array.aset! (FvmContinuumGrid.vel-z &grid) i (* 0.32 (Double.sin fz)))
+                      (when (and (< y 5) (and (>= x 5) (and (< x 11) (and (>= z 5) (< z 11)))))
+                        (Array.aset! (FvmContinuumGrid.temp &grid) i 2.2))))))))
+          (let [div0 (FvmContinuum.rms-divergence &grid)]
+            (do
+              (for [step 0 24]
+                (FvmContinuum.step-navier-stokes! &grid 0.65 0.045 1.25 1.35 0.055))
+              (let [div1  (FvmContinuum.rms-divergence &grid)
+                    vort1 (FvmContinuum.max-vorticity &grid)
+                    ke1   (FvmContinuum.kinetic-energy &grid)
+                    vy-pl @(Array.unsafe-nth (FvmContinuumGrid.vel-y &grid) (FvmContinuum.idx &grid 7 4 7))
+                    vy-fl @(Array.unsafe-nth (FvmContinuumGrid.vel-y &grid) (FvmContinuum.idx &grid 7 0 7))]
+                (do
+                  (set! state (Test.assert-true &state (< div1 (* 0.5 div0))
+                                "Artificial-compressibility pressure projection damps RMS velocity divergence by >2x"))
+                  (set! state (Test.assert-true &state (and (> vort1 0.02) (> ke1 0.01))
+                                "Rayleigh-Benard buoyancy + vorticity confinement develops 3D rotational circulation"))
+                  (set! state (Test.assert-true &state (> vy-pl 0.01)
+                                "Thermal plume generates buoyant upward +Y updraft"))
+                  (set! state (Test.assert-true &state (>= vy-fl 0.0)
+                                "Closed floor aperture enforces zero downward normal wall penetration"))))))))
+
+      ;; -----------------------------------------------------------------------
+      ;; 7. Proof (d): Live Radeon RX 580 WGPU Compute Pipeline Compilation Check!
+      ;; -----------------------------------------------------------------------
+      (let [ns-wgsl    (FvmContinuumWGSL.navier-stokes-plume-wgsl)
+            chem-wgsl  (FvmContinuumWGSL.isotropic19-advdiff-wgsl)
+            gat4-wgsl  (FvmContinuumWGSL.tent27-gather-wgsl 4 4096)
+            gat8-wgsl  (FvmContinuumWGSL.tent27-gather-wgsl 8 16384)]
+        (match (WGPU.create-context)
+          (Result.Error e)
+            (do
+              (IO.println &(String.concat &[@"WGPU context error: " e]))
+              (set! state (Test.assert-true &state false "WGPU context creation must succeed on RX 580")))
+          (Result.Success ctx)
+            (do
+              (set! state (assert-fvm-wgsl ctx &state &ns-wgsl   "FvmContinuumWGSL.navier-stokes-plume-wgsl compiles on RX 580"))
+              (set! state (assert-fvm-wgsl ctx &state &chem-wgsl "FvmContinuumWGSL.isotropic19-advdiff-wgsl compiles on RX 580"))
+              (set! state (assert-fvm-wgsl ctx &state &gat4-wgsl "FvmContinuumWGSL.tent27-gather-wgsl (B=4) compiles on RX 580"))
+              (set! state (assert-fvm-wgsl ctx &state &gat8-wgsl "FvmContinuumWGSL.tent27-gather-wgsl (B=8) compiles on RX 580"))
+              (WGPU.free-context ctx))))
+
+      (Test.print-test-results &state)
+      (if (> @(Test.State.failed &state) 0) 1 0))))

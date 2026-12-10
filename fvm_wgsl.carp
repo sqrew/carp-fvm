@@ -1,0 +1,108 @@
+;; =============================================================================
+;; carp-fvm / fvm_wgsl.carp
+;; Composable Dawn/Tint-Strict WGSL Generators for Decoupled Matter & Scalar FVM
+;;   - Compiles any `FvmMaterialTable` directly into a WGSL `MAT_LUT` function
+;;   - Zero early returns above any `workgroupBarrier()` (passes Chrome Dawn Tint!)
+;; =============================================================================
+
+(defmodule FvmWGSL
+  ;; Compile a Carp `FvmMaterialTable` into a pure WGSL lookup function (`0` hardcoded materials!)
+  (defn compile-material-lut-wgsl [mat-table]
+    (let [cnt   @(FvmMaterialTable.count mat-table)
+          words (FvmMaterialTable.words mat-table)
+          parts [@"// --- carp-fvm: Data-Driven WGSL Material LUT ---\n"
+                 @"struct CfvmMatProps {\n"
+                 @"    rho_sol:   u32,\n    rho_liq:   u32,\n    rho_gas:   u32,\n"
+                 @"    visc_q8:   u32,\n    cond_q8:   u32,\n    t_melt_dk: u32,\n    t_boil_dk: u32,\n"
+                 @"}\n\n"
+                 @"fn cfvm_get_mat_props(m_id: u32) -> CfvmMatProps {\n"
+                 @"    switch (m_id) {\n"]]
+      (do
+        (for [m 1 cnt]
+          (let [b  (* m 7)
+                rs (cslab-u2i @(Array.unsafe-nth words (+ b 0)))
+                rl (cslab-u2i @(Array.unsafe-nth words (+ b 1)))
+                rg (cslab-u2i @(Array.unsafe-nth words (+ b 2)))
+                vq (cslab-u2i @(Array.unsafe-nth words (+ b 3)))
+                cq (cslab-u2i @(Array.unsafe-nth words (+ b 4)))
+                tm (cslab-u2i @(Array.unsafe-nth words (+ b 5)))
+                tb (cslab-u2i @(Array.unsafe-nth words (+ b 6)))]
+            (when (> (+ rs (+ rl rg)) 0)
+              (Array.push-back! &parts
+                (String.concat &[
+                  @"        case " (Int.str m) @"u: { return CfvmMatProps("
+                  (Int.str rs) @"u, " (Int.str rl) @"u, " (Int.str rg) @"u, "
+                  (Int.str vq) @"u, " (Int.str cq) @"u, " (Int.str tm) @"u, " (Int.str tb) @"u); }\n"
+                ])))))
+        (Array.push-back! &parts
+          @"        default: { return CfvmMatProps(1000u, 1000u, 10u, 128u, 32u, 65000u, 65000u); }\n    }\n}\n")
+        (String.concat &parts))))
+
+  ;; Decoupled 16-Byte (`vec4<u32>`) Matter Cell WGSL Codec (temperature decoupled to external Field BLAS!)
+  (defn decoupled-cell-codec-wgsl []
+    (String.copy "
+// --- carp-fvm: Decoupled Partitioned Volume-Simplex Matter Cell (vec4<u32>) ---
+const CFVM_FULL_Q16:     u32 = 65535u;
+const CFVM_FOLD_BIT:     u32 = 0x80000000u;
+const CFVM_FOLD_LIQ_BIT: u32 = 0x01000000u;
+
+struct CfvmCell {
+    sol_mat:  u32,
+    liq_mat:  u32,
+    gas_mat:  u32,
+    flags:    u32,
+    sol_fill: u32,
+    liq_fill: u32,
+    gas_fill: u32,
+    aux:      u32,
+    vel:      vec3<i32>,
+}
+
+fn cfvm_unpack_cell(raw: vec4<u32>) -> CfvmCell {
+    var c: CfvmCell;
+    c.sol_mat  = raw.x & 0xFFu;
+    c.liq_mat  = (raw.x >> 8u)  & 0xFFu;
+    c.gas_mat  = (raw.x >> 16u) & 0xFFu;
+    c.flags    = (raw.x >> 24u) & 0xFFu;
+    c.sol_fill = raw.y & 0xFFFFu;
+    c.liq_fill = (raw.y >> 16u) & 0xFFFFu;
+    c.gas_fill = raw.z & 0xFFFFu;
+    c.aux      = (raw.z >> 16u) & 0xFFFFu;
+    if (c.sol_fill == 0u) { c.sol_mat = 0u; }
+    if (c.liq_fill == 0u) { c.liq_mat = 0u; }
+    if (c.gas_fill == 0u) { c.gas_mat = 0u; }
+    let vx = i32(raw.w << 22u) >> 22;
+    let vy = i32(raw.w << 12u) >> 22;
+    let vz = i32(raw.w << 2u)  >> 22;
+    c.vel  = vec3<i32>(vx, vy, vz);
+    return c;
+}
+
+fn cfvm_pack_cell(in_c: CfvmCell) -> vec4<u32> {
+    let sm = select(0u, in_c.sol_mat & 0xFFu, in_c.sol_fill > 0u);
+    let lm = select(0u, in_c.liq_mat & 0xFFu, in_c.liq_fill > 0u);
+    let gm = select(0u, in_c.gas_mat & 0xFFu, in_c.gas_fill > 0u);
+    let vx = u32(clamp(in_c.vel.x, -511, 511)) & 0x3FFu;
+    let vy = u32(clamp(in_c.vel.y, -511, 511)) & 0x3FFu;
+    let vz = u32(clamp(in_c.vel.z, -511, 511)) & 0x3FFu;
+    return vec4<u32>(
+        sm | (lm << 8u) | (gm << 16u) | ((in_c.flags & 0xFFu) << 24u),
+        (in_c.sol_fill & 0xFFFFu) | ((in_c.liq_fill & 0xFFFFu) << 16u),
+        (in_c.gas_fill & 0xFFFFu) | ((in_c.aux & 0xFFFFu) << 16u),
+        vx | (vy << 10u) | (vz << 20u)
+    );
+}
+
+fn cfvm_encode_folded_matter(mat_id: u32, is_liq: bool) -> u32 {
+    return CFVM_FOLD_BIT | select(0u, CFVM_FOLD_LIQ_BIT, is_liq) | ((mat_id & 0xFFu) << 16u);
+}
+
+fn cfvm_decode_folded_matter(slot: u32) -> CfvmCell {
+    let m = (slot >> 16u) & 0xFFu;
+    if ((slot & CFVM_FOLD_LIQ_BIT) != 0u) {
+        return CfvmCell(0u, m, 0u, 0u, 0u, CFVM_FULL_Q16, 0u, 0u, vec3<i32>(0));
+    }
+    return CfvmCell(m, 0u, 0u, 0u, CFVM_FULL_Q16, 0u, 0u, 0u, vec3<i32>(0));
+}
+"))
+)

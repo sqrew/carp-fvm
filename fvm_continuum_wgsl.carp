@@ -1,0 +1,540 @@
+;; =============================================================================
+;; carp-fvm / fvm_continuum_wgsl.carp
+;; Dawn/Tint-Strict WGSL Compute Generators for 3D Continuum Hydrodynamics & Transport:
+;;   1. `cutcell-aperture-helpers-wgsl` — SDF Porosity (alpha), small-cell guard
+;;      `1 / max(0.14, alpha)`, 6 staggered face apertures (beta_{a,+/-}), wall projection
+;;   2. `navier-stokes-plume-wgsl`      — 3D Cut-Cell Artificial-Compressibility Navier-Stokes
+;;      + Thermal Plumes + 3D Fedkiw-Stam-Jensen Vorticity Confinement + Rayleigh-Benard Buoyancy
+;;   3. `isotropic19-advdiff-wgsl`      — 19-Point O(k^4)-Isotropic Convex Diffusion (`1/12`
+;;      faces + `1/24` edges) + Cut-Cell Zero-Seepage Aperture-Weighted Advection-Diffusion
+;;   4. `tent27-gather-wgsl`            — Sparse-Brick Cooperative `(B+2)^3` LDS Apron 27-Tap
+;;      Partition-of-Unity Trilinear Tent Gather Reintegration + Frontier Displacement Clamp
+;; =============================================================================
+
+(defmodule FvmContinuumWGSL
+  ;; 1. Composable Cut-Cell SDF Porosity & Staggered Face Aperture Helpers
+  (defn cutcell-aperture-helpers-wgsl []
+    (String.copy "
+// --- carp-fvm: Cut-Cell SDF Porosity & Staggered 6-Face Aperture Helpers ---
+fn cfvm_flat3(x: u32, y: u32, z: u32, n_u: u32) -> u32 {
+    return (z * n_u + y) * n_u + x;
+}
+
+fn cfvm_coord_n(v: i32, n_i: i32, wall_mode: f32) -> u32 {
+    if (wall_mode > 0.5) {
+        return u32(clamp(v, 0, n_i - 1));
+    }
+    return u32(((v % n_i) + n_i) % n_i);
+}
+
+fn cfvm_open_vol(sdf_val: f32, cell_h: f32) -> f32 {
+    return clamp(0.5 + sdf_val / max(0.5, cell_h), 0.0, 1.0);
+}
+
+fn cfvm_cap_inv(alpha: f32) -> f32 {
+    return 1.0 / max(0.14, alpha);
+}
+
+fn cfvm_face_aperture(coord_nb: i32, n_i: i32, wall_mode: f32, sdf_me: f32, sdf_nb: f32, cell_h: f32) -> f32 {
+    if (wall_mode > 0.5 && (coord_nb < 0 || coord_nb >= n_i)) {
+        return 0.0;
+    }
+    let a_me = cfvm_open_vol(sdf_me, cell_h);
+    let a_nb = cfvm_open_vol(sdf_nb, cell_h);
+    if (a_me <= 0.01 || a_nb <= 0.01) {
+        return 0.0;
+    }
+    return clamp(0.5 + 0.5 * (sdf_me + sdf_nb) / max(0.5, cell_h), 0.0, 1.0);
+}
+
+fn cfvm_project_wall_vel(
+    vel_in: vec3<f32>,
+    bxp: f32, bxm: f32,
+    byp: f32, bym: f32,
+    bzp: f32, bzm: f32
+) -> vec3<f32> {
+    var v = vel_in;
+    if (bxm <= 0.02) { v.x = max(0.0, v.x); }
+    if (bxp <= 0.02) { v.x = min(0.0, v.x); }
+    if (bym <= 0.02) { v.y = max(0.0, v.y); }
+    if (byp <= 0.02) { v.y = min(0.0, v.y); }
+    if (bzm <= 0.02) { v.z = max(0.0, v.z); }
+    if (bzp <= 0.02) { v.z = min(0.0, v.z); }
+    return v;
+}
+"))
+
+  ;; 2. Complete 3D Cut-Cell Damped Artificial-Compressibility Navier-Stokes + Thermal Plume WGSL
+  (defn navier-stokes-plume-wgsl []
+    (String.concat &[
+      (cutcell-aperture-helpers-wgsl)
+      @"
+struct FvmNsParams {
+    grid_n:    u32,
+    pad0:      u32,
+    pad1:      u32,
+    pad2:      u32,
+    cfg0:      vec4<f32>, // x=dt, y=cell_h, z=wall_mode, w=viscosity
+    cfg1:      vec4<f32>, // x=vort_k, y=buoy_k, z=heat_diff, w=max_speed
+};
+
+@group(0) @binding(0) var<uniform> u: FvmNsParams;
+@group(0) @binding(1) var<storage, read> sdf_in: array<f32>;
+@group(0) @binding(2) var<storage, read> vel_temp_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> pres_in: array<f32>;
+@group(0) @binding(4) var<storage, read> src_in: array<vec4<f32>>; // xyz=body impulse, w=heat source
+@group(0) @binding(5) var<storage, read_write> vel_temp_out: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read_write> pres_out: array<f32>;
+
+fn load_vt(x: i32, y: i32, z: i32, n_i: i32, n_u: u32, wall_mode: f32) -> vec4<f32> {
+    let cx = cfvm_coord_n(x, n_i, wall_mode);
+    let cy = cfvm_coord_n(y, n_i, wall_mode);
+    let cz = cfvm_coord_n(z, n_i, wall_mode);
+    var st = vel_temp_in[cfvm_flat3(cx, cy, cz, n_u)];
+    if (wall_mode > 0.5) {
+        if (x < 0 || x >= n_i) { st.x = 0.0; }
+        if (y < 0 || y >= n_i) { st.y = 0.0; }
+        if (z < 0 || z >= n_i) { st.z = 0.0; }
+    }
+    return st;
+}
+
+fn load_pr(x: i32, y: i32, z: i32, n_i: i32, n_u: u32, wall_mode: f32) -> f32 {
+    return pres_in[cfvm_flat3(
+        cfvm_coord_n(x, n_i, wall_mode),
+        cfvm_coord_n(y, n_i, wall_mode),
+        cfvm_coord_n(z, n_i, wall_mode), n_u)];
+}
+
+fn load_sd(x: i32, y: i32, z: i32, n_i: i32, n_u: u32, wall_mode: f32) -> f32 {
+    return sdf_in[cfvm_flat3(
+        cfvm_coord_n(x, n_i, wall_mode),
+        cfvm_coord_n(y, n_i, wall_mode),
+        cfvm_coord_n(z, n_i, wall_mode), n_u)];
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n_u = u.grid_n;
+    if (gid.x >= n_u || gid.y >= n_u || gid.z >= n_u) {
+        return;
+    }
+    let n_i       = i32(n_u);
+    let dt_eff    = clamp(u.cfg0.x, 0.01, 1.0);
+    let cell_h    = max(0.5, u.cfg0.y);
+    let wall_mode = u.cfg0.z;
+    let visc_k    = clamp(u.cfg0.w, 0.0, 0.16);
+    let vort_k    = u.cfg1.x;
+    let buoy_k    = u.cfg1.y;
+    let kt        = clamp(u.cfg1.z, 0.0, 0.16);
+    let vmax      = max(0.25, u.cfg1.w);
+
+    let ix   = i32(gid.x);
+    let iy   = i32(gid.y);
+    let iz   = i32(gid.z);
+    let idx  = cfvm_flat3(gid.x, gid.y, gid.z, n_u);
+    let s_me = sdf_in[idx];
+    let alpha = cfvm_open_vol(s_me, cell_h);
+    if (alpha <= 0.01) {
+        vel_temp_out[idx] = vec4<f32>(0.0);
+        pres_out[idx]     = 0.0;
+        return;
+    }
+
+    let st_me = vel_temp_in[idx];
+    let p_me  = pres_in[idx];
+
+    let st_xp = load_vt(ix + 1, iy, iz, n_i, n_u, wall_mode);
+    let st_xm = load_vt(ix - 1, iy, iz, n_i, n_u, wall_mode);
+    let st_yp = load_vt(ix, iy + 1, iz, n_i, n_u, wall_mode);
+    let st_ym = load_vt(ix, iy - 1, iz, n_i, n_u, wall_mode);
+    let st_zp = load_vt(ix, iy, iz + 1, n_i, n_u, wall_mode);
+    let st_zm = load_vt(ix, iy, iz - 1, n_i, n_u, wall_mode);
+
+    let pr_xp = load_pr(ix + 1, iy, iz, n_i, n_u, wall_mode);
+    let pr_xm = load_pr(ix - 1, iy, iz, n_i, n_u, wall_mode);
+    let pr_yp = load_pr(ix, iy + 1, iz, n_i, n_u, wall_mode);
+    let pr_ym = load_pr(ix, iy - 1, iz, n_i, n_u, wall_mode);
+    let pr_zp = load_pr(ix, iy, iz + 1, n_i, n_u, wall_mode);
+    let pr_zm = load_pr(ix, iy, iz - 1, n_i, n_u, wall_mode);
+
+    let bxp = cfvm_face_aperture(ix + 1, n_i, wall_mode, s_me, load_sd(ix + 1, iy, iz, n_i, n_u, wall_mode), cell_h);
+    let bxm = cfvm_face_aperture(ix - 1, n_i, wall_mode, s_me, load_sd(ix - 1, iy, iz, n_i, n_u, wall_mode), cell_h);
+    let byp = cfvm_face_aperture(iy + 1, n_i, wall_mode, s_me, load_sd(ix, iy + 1, iz, n_i, n_u, wall_mode), cell_h);
+    let bym = cfvm_face_aperture(iy - 1, n_i, wall_mode, s_me, load_sd(ix, iy - 1, iz, n_i, n_u, wall_mode), cell_h);
+    let bzp = cfvm_face_aperture(iz + 1, n_i, wall_mode, s_me, load_sd(ix, iy, iz + 1, n_i, n_u, wall_mode), cell_h);
+    let bzm = cfvm_face_aperture(iz - 1, n_i, wall_mode, s_me, load_sd(ix, iy, iz - 1, n_i, n_u, wall_mode), cell_h);
+
+    let cap_inv = cfvm_cap_inv(alpha);
+
+    // 1. Antisymmetric Cut-Cell Face Fluxes & Jacobi-Smoothed Artificial-Compressibility Pressure
+    let vx_p  = bxp * 0.5 * (st_me.x + st_xp.x);
+    let vx_m  = bxm * 0.5 * (st_xm.x + st_me.x);
+    let vy_p  = byp * 0.5 * (st_me.y + st_yp.y);
+    let vy_m  = bym * 0.5 * (st_ym.y + st_me.y);
+    let vz_p  = bzp * 0.5 * (st_me.z + st_zp.z);
+    let vz_m  = bzm * 0.5 * (st_zm.z + st_me.z);
+    let div_u = ((vx_p - vx_m) + (vy_p - vy_m) + (vz_p - vz_m)) * cap_inv;
+
+    let p_lap = (bxp * (pr_xp - p_me) + bxm * (pr_xm - p_me)
+               + byp * (pr_yp - p_me) + bym * (pr_ym - p_me)
+               + bzp * (pr_zp - p_me) + bzm * (pr_zm - p_me)) * (1.0 / 6.0);
+    let p_next = clamp((p_me + 0.20 * p_lap - 0.44 * div_u) * 0.992, -4.5, 4.5);
+
+    // 2. Donor-Cell Upwind Momentum & Thermal Advection + Aperture-Weighted Viscosity - grad(p)
+    let adv_s = 0.16 * dt_eff;
+    var d_vel = vec3<f32>(0.0);
+
+    d_vel = d_vel + visc_k * (bxp * (st_xp.xyz - st_me.xyz) + bxm * (st_xm.xyz - st_me.xyz));
+    d_vel = d_vel + adv_s  * (max(0.0, -vx_p) * (st_xp.xyz - st_me.xyz) + max(0.0, vx_m) * (st_xm.xyz - st_me.xyz));
+    d_vel.x = d_vel.x - 0.28 * (bxp * (pr_xp - p_me) - bxm * (pr_xm - p_me));
+
+    d_vel = d_vel + visc_k * (byp * (st_yp.xyz - st_me.xyz) + bym * (st_ym.xyz - st_me.xyz));
+    d_vel = d_vel + adv_s  * (max(0.0, -vy_p) * (st_yp.xyz - st_me.xyz) + max(0.0, vy_m) * (st_ym.xyz - st_me.xyz));
+    d_vel.y = d_vel.y - 0.28 * (byp * (pr_yp - p_me) - bym * (pr_ym - p_me));
+
+    d_vel = d_vel + visc_k * (bzp * (st_zp.xyz - st_me.xyz) + bzm * (st_zm.xyz - st_me.xyz));
+    d_vel = d_vel + adv_s  * (max(0.0, -vz_p) * (st_zp.xyz - st_me.xyz) + max(0.0, vz_m) * (st_zm.xyz - st_me.xyz));
+    d_vel.z = d_vel.z - 0.28 * (bzp * (pr_zp - p_me) - bzm * (pr_zm - p_me));
+
+    let d_tmp = kt    * (bxp * (st_xp.w - st_me.w) + bxm * (st_xm.w - st_me.w)
+                       + byp * (st_yp.w - st_me.w) + bym * (st_ym.w - st_me.w)
+                       + bzp * (st_zp.w - st_me.w) + bzm * (st_zm.w - st_me.w))
+              + adv_s * (max(0.0, -vx_p) * (st_xp.w - st_me.w) + max(0.0, vx_m) * (st_xm.w - st_me.w)
+                       + max(0.0, -vy_p) * (st_yp.w - st_me.w) + max(0.0, vy_m) * (st_ym.w - st_me.w)
+                       + max(0.0, -vz_p) * (st_zp.w - st_me.w) + max(0.0, vz_m) * (st_zm.w - st_me.w));
+
+    // 3. 3D Fedkiw-Stam-Jensen Vorticity Confinement
+    var f_vort = vec3<f32>(0.0);
+    if (abs(vort_k) > 1.0e-4) {
+        let curl_me = 0.5 * vec3<f32>(
+            (st_yp.z - st_ym.z) - (st_zp.y - st_zm.y),
+            (st_zp.x - st_zm.x) - (st_xp.z - st_xm.z),
+            (st_xp.y - st_xm.y) - (st_yp.x - st_ym.x)
+        );
+        let om_xp = 0.5 * length(vec3<f32>(0.0, -(st_xp.z - st_me.z), st_xp.y - st_me.y));
+        let om_xm = 0.5 * length(vec3<f32>(0.0, -(st_me.z - st_xm.z), st_me.y - st_xm.y));
+        let om_yp = 0.5 * length(vec3<f32>(st_yp.z - st_me.z, 0.0, -(st_yp.x - st_me.x)));
+        let om_ym = 0.5 * length(vec3<f32>(st_me.z - st_ym.z, 0.0, -(st_me.x - st_ym.x)));
+        let om_zp = 0.5 * length(vec3<f32>(-(st_zp.y - st_me.y), st_zp.x - st_me.x, 0.0));
+        let om_zm = 0.5 * length(vec3<f32>(-(st_me.y - st_zm.y), st_me.x - st_zm.x, 0.0));
+        let eta   = vec3<f32>(om_xp - om_xm, om_yp - om_ym, om_zp - om_zm);
+        let elen  = length(eta);
+        if (elen > 1.0e-4) {
+            f_vort = cross(eta / elen, curl_me) * (vort_k * 0.095 * alpha * dt_eff);
+        }
+    }
+
+    let ext        = src_in[idx];
+    let drag_decay = clamp(1.0 - (0.008 + visc_k * 0.20) * dt_eff, 0.88, 0.999);
+    var vel_next   = (st_me.xyz + d_vel * cap_inv + f_vort + ext.xyz * dt_eff) * drag_decay;
+    var tmp_next   = clamp((st_me.w + d_tmp * cap_inv + ext.w * dt_eff) * 0.992, 0.0, 4.0);
+
+    // 4. Rayleigh-Benard Boussinesq Vertical Buoyancy
+    if (abs(buoy_k) > 1.0e-5) {
+        vel_next.y = vel_next.y + buoy_k * tmp_next * (0.052 * dt_eff);
+    }
+
+    // 5. Zero Normal Penetration into Closed Cut-Cell Faces
+    vel_next = cfvm_project_wall_vel(vel_next, bxp, bxm, byp, bym, bzp, bzm);
+    let vmag = length(vel_next);
+    if (vmag > vmax) {
+        vel_next = vel_next * (vmax / vmag);
+    }
+
+    vel_temp_out[idx] = vec4<f32>(vel_next, tmp_next);
+    pres_out[idx]     = p_next;
+}
+"
+    ]))
+
+  ;; 3. 19-Point O(k^4)-Isotropic Convex Diffusion + Cut-Cell Zero-Seepage Advection-Diffusion WGSL
+  (defn isotropic19-advdiff-wgsl []
+    (String.concat &[
+      (cutcell-aperture-helpers-wgsl)
+      @"
+struct FvmAdvDiffParams {
+    grid_n: u32,
+    pad0:   u32,
+    pad1:   u32,
+    pad2:   u32,
+    cfg0:   vec4<f32>, // x=dt, y=cell_h, z=wall_mode, w=diff_rate
+    cfg1:   vec4<f32>, // x=adv_scale, y=decay, z=max_val, w=pad
+};
+
+@group(0) @binding(0) var<uniform> u: FvmAdvDiffParams;
+@group(0) @binding(1) var<storage, read> sdf_in: array<f32>;
+@group(0) @binding(2) var<storage, read> vel_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> chem_in: array<vec4<f32>>;
+@group(0) @binding(4) var<storage, read> emit_in: array<vec4<f32>>;
+@group(0) @binding(5) var<storage, read_write> chem_out: array<vec4<f32>>;
+
+fn load_c4(x: i32, y: i32, z: i32, n_i: i32, n_u: u32, wm: f32) -> vec4<f32> {
+    return chem_in[cfvm_flat3(cfvm_coord_n(x, n_i, wm), cfvm_coord_n(y, n_i, wm), cfvm_coord_n(z, n_i, wm), n_u)];
+}
+
+fn load_s1(x: i32, y: i32, z: i32, n_i: i32, n_u: u32, wm: f32) -> f32 {
+    return sdf_in[cfvm_flat3(cfvm_coord_n(x, n_i, wm), cfvm_coord_n(y, n_i, wm), cfvm_coord_n(z, n_i, wm), n_u)];
+}
+
+@compute @workgroup_size(4, 4, 4)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let n_u = u.grid_n;
+    if (gid.x >= n_u || gid.y >= n_u || gid.z >= n_u) {
+        return;
+    }
+    let n_i       = i32(n_u);
+    let dt        = u.cfg0.x;
+    let cell_h    = max(0.5, u.cfg0.y);
+    let wall_mode = u.cfg0.z;
+    let a_diff    = clamp(u.cfg0.w, 0.0, 0.90);
+    let adv_s     = u.cfg1.x;
+    let decay     = clamp(u.cfg1.y, 0.0, 1.0);
+    let max_v     = max(1.0, u.cfg1.z);
+
+    let ix    = i32(gid.x);
+    let iy    = i32(gid.y);
+    let iz    = i32(gid.z);
+    let idx   = cfvm_flat3(gid.x, gid.y, gid.z, n_u);
+    let s_me  = sdf_in[idx];
+    let alpha = cfvm_open_vol(s_me, cell_h);
+    if (alpha <= 0.01) {
+        chem_out[idx] = vec4<f32>(0.0);
+        return;
+    }
+
+    let c0  = chem_in[idx];
+    let cxp = load_c4(ix + 1, iy, iz, n_i, n_u, wall_mode);
+    let cxm = load_c4(ix - 1, iy, iz, n_i, n_u, wall_mode);
+    let cyp = load_c4(ix, iy + 1, iz, n_i, n_u, wall_mode);
+    let cym = load_c4(ix, iy - 1, iz, n_i, n_u, wall_mode);
+    let czp = load_c4(ix, iy, iz + 1, n_i, n_u, wall_mode);
+    let czm = load_c4(ix, iy, iz - 1, n_i, n_u, wall_mode);
+
+    let bxp = cfvm_face_aperture(ix + 1, n_i, wall_mode, s_me, load_s1(ix + 1, iy, iz, n_i, n_u, wall_mode), cell_h);
+    let bxm = cfvm_face_aperture(ix - 1, n_i, wall_mode, s_me, load_s1(ix - 1, iy, iz, n_i, n_u, wall_mode), cell_h);
+    let byp = cfvm_face_aperture(iy + 1, n_i, wall_mode, s_me, load_s1(ix, iy + 1, iz, n_i, n_u, wall_mode), cell_h);
+    let bym = cfvm_face_aperture(iy - 1, n_i, wall_mode, s_me, load_s1(ix, iy - 1, iz, n_i, n_u, wall_mode), cell_h);
+    let bzp = cfvm_face_aperture(iz + 1, n_i, wall_mode, s_me, load_s1(ix, iy, iz + 1, n_i, n_u, wall_mode), cell_h);
+    let bzm = cfvm_face_aperture(iz - 1, n_i, wall_mode, s_me, load_s1(ix, iy, iz - 1, n_i, n_u, wall_mode), cell_h);
+
+    let interior_box = (wall_mode <= 0.5) || (ix > 0 && ix + 1 < n_i && iy > 0 && iy + 1 < n_i && iz > 0 && iz + 1 < n_i);
+    let faces_open   = bxp > 0.999 && bxm > 0.999 && byp > 0.999 && bym > 0.999 && bzp > 0.999 && bzm > 0.999;
+
+    var d_diff = vec4<f32>(0.0);
+    if (interior_box && faces_open && s_me > 1.8 * cell_h) {
+        let e_sum = load_c4(ix+1, iy+1, iz, n_i, n_u, wall_mode) + load_c4(ix+1, iy-1, iz, n_i, n_u, wall_mode)
+                  + load_c4(ix-1, iy+1, iz, n_i, n_u, wall_mode) + load_c4(ix-1, iy-1, iz, n_i, n_u, wall_mode)
+                  + load_c4(ix+1, iy, iz+1, n_i, n_u, wall_mode) + load_c4(ix+1, iy, iz-1, n_i, n_u, wall_mode)
+                  + load_c4(ix-1, iy, iz+1, n_i, n_u, wall_mode) + load_c4(ix-1, iy, iz-1, n_i, n_u, wall_mode)
+                  + load_c4(ix, iy+1, iz+1, n_i, n_u, wall_mode) + load_c4(ix, iy+1, iz-1, n_i, n_u, wall_mode)
+                  + load_c4(ix, iy-1, iz+1, n_i, n_u, wall_mode) + load_c4(ix, iy-1, iz-1, n_i, n_u, wall_mode);
+        let f_sum = cxp + cxm + cyp + cym + czp + czm;
+        d_diff    = (f_sum * (1.0 / 12.0) + e_sum * (1.0 / 24.0)) - c0;
+    } else {
+        d_diff = (bxp * (cxp - c0) + bxm * (cxm - c0)
+                + byp * (cyp - c0) + bym * (cym - c0)
+                + bzp * (czp - c0) + bzm * (czm - c0)) / (6.0 * max(0.20, alpha));
+    }
+
+    var c_next = c0 + a_diff * d_diff;
+    if (adv_s > 0.0) {
+        let fl    = vel_in[idx].xyz;
+        let v_adv = clamp(fl * (dt / cell_h) * adv_s, vec3<f32>(-0.28), vec3<f32>(0.28));
+        let adv_x = select(bxp * (-v_adv.x) * (cxp - c0), bxm * v_adv.x * (cxm - c0), v_adv.x >= 0.0);
+        let adv_y = select(byp * (-v_adv.y) * (cyp - c0), bym * v_adv.y * (cym - c0), v_adv.y >= 0.0);
+        let adv_z = select(bzp * (-v_adv.z) * (czp - c0), bzm * v_adv.z * (czm - c0), v_adv.z >= 0.0);
+        c_next    = c_next + (adv_x + adv_y + adv_z) / max(0.22, alpha);
+    }
+    c_next        = clamp(c_next * decay + emit_in[idx] * dt, vec4<f32>(0.0), vec4<f32>(max_v));
+    chem_out[idx] = c_next;
+}
+"
+    ]))
+
+  ;; 4. Sparse-Brick Cooperative `(B+2)^3` LDS Apron 27-Tap Partition-of-Unity Trilinear Tent Gather
+  ;;    Parameterized for `brick-dim` (`4` or `8`) with saturated-pool (`EMPTY_BRICK`) & closed-wall
+  ;;    frontier displacement clamp (`0.000%` mass drift, 0 early returns above `workgroupBarrier()`!).
+  (defn tent27-gather-wgsl [brick-dim cap-pow2]
+    (let [bd       (if (<= brick-dim 4) 4 8)
+          cap      (cslab-next-pow2 (if (> cap-pow2 4) cap-pow2 4))
+          gdim     (+ bd 2)
+          gvox     (* (* gdim gdim) gdim)
+          wg-attr  (if (= bd 4) @"@workgroup_size(4, 4, 4)" @"@workgroup_size(8, 8, 4)")
+          wg-th    (if (= bd 4) 64 256)
+          tid-expr (if (= bd 4) @"(lid.z << 4u) | (lid.y << 2u) | lid.x" @"(lid.z << 6u) | (lid.y << 3u) | lid.x")
+          z-passes (if (= bd 4) 1 2)
+          hi-loc   (- bd 1)]
+      (String.concat &[
+        (BlasWGSL.common-bitmask-wgsl)
+        (BlasWGSL.bcoord-codec-wgsl)
+        (BlasActiveWGSL.brick-indexing-wgsl bd)
+        @"
+struct FvmGatherUni {
+    grid_n:    u32,
+    src_ping:  u32,
+    wall_mode: f32,
+    dt:        f32,
+};
+
+const CFVM_GATHER_CAP: u32 = " (Int.str cap) @"u;
+
+@group(0) @binding(0) var<uniform> gu: FvmGatherUni;
+@group(0) @binding(1) var<storage, read> mass_in: array<vec4<f32>>;
+@group(0) @binding(2) var<storage, read> disp_in: array<vec4<f32>>;
+@group(0) @binding(3) var<storage, read> nav_in: array<u32>;
+@group(0) @binding(4) var<storage, read_write> mass_out: array<vec4<f32>>;
+
+var<workgroup> wg_slots:  array<u32, 27>;
+var<workgroup> smem_mass: array<vec4<f32>, " (Int.str gvox) @">;
+var<workgroup> smem_disp: array<vec4<f32>, " (Int.str gvox) @">;
+
+fn fg_act_off(mb: u32, ping: u32) -> u32 { return 16u + select(0u, mb, ping != 0u); }
+fn fg_dir_off(mb: u32) -> u32 { return 16u + 4u * mb; }
+fn fg_apron_idx(sx: u32, sy: u32, sz: u32) -> u32 { return (sz * " (Int.str gdim) @"u + sy) * " (Int.str gdim) @"u + sx; }
+
+// Saturated-Pool Frontier & Closed-Wall Displacement Clamp (`0.000%` Mass Drift!)
+fn cfvm_clamp_frontier_disp(
+    v_raw: vec3<f32>,
+    gid:   vec3<u32>,
+    lx:    u32,
+    ly:    u32,
+    lz:    u32,
+    ox_src: i32,
+    oy_src: i32,
+    oz_src: i32,
+    gn_u:  u32,
+    mb:    u32,
+    wall_mode: f32
+) -> vec3<f32> {
+    var d  = v_raw;
+    let dl = length(d);
+    if (dl > 0.88) {
+        d = d * (0.88 / dl);
+    }
+    if (wall_mode > 0.5) {
+        let mc = gn_u - 1u;
+        if (gid.x == 0u) { d.x = max(0.0, d.x); }
+        if (gid.x == mc) { d.x = min(0.0, d.x); }
+        if (gid.y == 0u) { d.y = max(0.0, d.y); }
+        if (gid.y == mc) { d.y = min(0.0, d.y); }
+        if (gid.z == 0u) { d.z = max(0.0, d.z); }
+        if (gid.z == mc) { d.z = min(0.0, d.z); }
+    }
+    // Only clamp brick boundaries inside the center brick (apron sources already reside in neighbor bricks)
+    if (ox_src == 0 && oy_src == 0 && oz_src == 0) {
+        if (lx == 0u && d.x < 0.0 && wg_slots[cblas_nb27_idx(-1, 0, 0)] >= mb) { d.x = 0.0; }
+        if (lx == " (Int.str hi-loc) @"u && d.x > 0.0 && wg_slots[cblas_nb27_idx( 1, 0, 0)] >= mb) { d.x = 0.0; }
+        if (ly == 0u && d.y < 0.0 && wg_slots[cblas_nb27_idx(0, -1, 0)] >= mb) { d.y = 0.0; }
+        if (ly == " (Int.str hi-loc) @"u && d.y > 0.0 && wg_slots[cblas_nb27_idx(0,  1, 0)] >= mb) { d.y = 0.0; }
+        if (lz == 0u && d.z < 0.0 && wg_slots[cblas_nb27_idx(0, 0, -1)] >= mb) { d.z = 0.0; }
+        if (lz == " (Int.str hi-loc) @"u && d.z > 0.0 && wg_slots[cblas_nb27_idx(0, 0,  1)] >= mb) { d.z = 0.0; }
+        let ox_d = select(select(0, -1, lx == 0u && d.x < 0.0), 1, lx == " (Int.str hi-loc) @"u && d.x > 0.0);
+        let oy_d = select(select(0, -1, ly == 0u && d.y < 0.0), 1, ly == " (Int.str hi-loc) @"u && d.y > 0.0);
+        let oz_d = select(select(0, -1, lz == 0u && d.z < 0.0), 1, lz == " (Int.str hi-loc) @"u && d.z > 0.0);
+        if ((ox_d != 0 || oy_d != 0 || oz_d != 0) && wg_slots[cblas_nb27_idx(ox_d, oy_d, oz_d)] >= mb) {
+            return vec3<f32>(0.0);
+        }
+    }
+    return d;
+}
+
+@compute " (String.copy &wg-attr) @"
+fn cs_main(
+    @builtin(local_invocation_id) lid: vec3<u32>,
+    @builtin(workgroup_id)        wid: vec3<u32>
+) {
+    let gn_u   = gu.grid_n;
+    let pt_dim = gn_u >> CBLAS_BRICK_SHIFT;
+    let pt_i   = i32(pt_dim);
+    let mb     = CFVM_GATHER_CAP;
+    let tid    = " (String.copy &tid-expr) @";
+
+    let b_pk = nav_in[fg_act_off(mb, gu.src_ping) + wid.x];
+    let bc   = cblas_unpack_bcoord(b_pk);
+    let pt_o = fg_dir_off(mb);
+
+    if (tid < 27u) {
+        let dz  = i32(tid / 9u) - 1;
+        let rem = tid % 9u;
+        let dy  = i32(rem / 3u) - 1;
+        let dx  = i32(rem % 3u) - 1;
+        let nbx = i32(bc.x) + dx;
+        let nby = i32(bc.y) + dy;
+        let nbz = i32(bc.z) + dz;
+        if (gu.wall_mode > 0.5 && (nbx < 0 || nbx >= pt_i || nby < 0 || nby >= pt_i || nbz < 0 || nbz >= pt_i)) {
+            wg_slots[tid] = CBLAS_EMPTY_BRICK;
+        } else {
+            wg_slots[tid] = nav_in[pt_o + cblas_pt_flat(cblas_wrap_n(nbx, pt_i), cblas_wrap_n(nby, pt_i), cblas_wrap_n(nbz, pt_i), pt_dim)];
+        }
+    }
+    workgroupBarrier();
+
+    let gd     = CBLAS_GUTTER_DIM;
+    let hi_edg = gd - 1u;
+    for (var idx = tid; idx < CBLAS_GUTTER_VOX; idx = idx + " (Int.str wg-th) @"u) {
+        let sx  = idx % gd;
+        let tmp = idx / gd;
+        let sy  = tmp % gd;
+        let sz  = tmp / gd;
+        let ox  = select(select(0, -1, sx == 0u), 1, sx == hi_edg);
+        let oy  = select(select(0, -1, sy == 0u), 1, sy == hi_edg);
+        let oz  = select(select(0, -1, sz == 0u), 1, sz == hi_edg);
+        let ns  = wg_slots[cblas_nb27_idx(ox, oy, oz)];
+        var mv  = vec4<f32>(0.0);
+        var dv  = vec4<f32>(0.0);
+        if (ns < mb) {
+            let lx  = u32((i32(sx) - 1 + " (Int.str bd) @") & " (Int.str (- bd 1)) @");
+            let ly  = u32((i32(sy) - 1 + " (Int.str bd) @") & " (Int.str (- bd 1)) @");
+            let lz  = u32((i32(sz) - 1 + " (Int.str bd) @") & " (Int.str (- bd 1)) @");
+            let vid = cblas_brick_vox_idx(ns, lx, ly, lz);
+            mv      = mass_in[vid];
+            let raw_d = disp_in[vid].xyz * gu.dt;
+            let gx  = u32(cblas_coord_n(i32(bc.x * CBLAS_BRICK_DIM) + i32(sx) - 1, i32(gn_u), gu.wall_mode));
+            let gy  = u32(cblas_coord_n(i32(bc.y * CBLAS_BRICK_DIM) + i32(sy) - 1, i32(gn_u), gu.wall_mode));
+            let gz  = u32(cblas_coord_n(i32(bc.z * CBLAS_BRICK_DIM) + i32(sz) - 1, i32(gn_u), gu.wall_mode));
+            let cd  = cfvm_clamp_frontier_disp(raw_d, vec3<u32>(gx, gy, gz), lx, ly, lz, ox, oy, oz, gn_u, mb, gu.wall_mode);
+            dv      = vec4<f32>(cd, 0.0);
+        }
+        smem_mass[idx] = mv;
+        smem_disp[idx] = dv;
+    }
+    workgroupBarrier();
+
+    let my_slot = wg_slots[13];
+    if (my_slot >= mb) {
+        return;
+    }
+
+    let sx_c = i32(lid.x) + 1;
+    let sy_c = i32(lid.y) + 1;
+    for (var zh = 0u; zh < " (Int.str z-passes) @"u; zh = zh + 1u) {
+        let lz   = lid.z + zh * 4u;
+        let sz_c = i32(lz) + 1;
+        var acc  = vec4<f32>(0.0);
+        for (var oz = -1; oz <= 1; oz = oz + 1) {
+            let foz = f32(oz);
+            let sz  = u32(sz_c + oz);
+            for (var oy = -1; oy <= 1; oy = oy + 1) {
+                let foy = f32(oy);
+                let sy  = u32(sy_c + oy);
+                for (var ox = -1; ox <= 1; ox = ox + 1) {
+                    let ai = fg_apron_idx(u32(sx_c + ox), sy, sz);
+                    let ms = smem_mass[ai];
+                    if (ms.w > 0.0 || (ms.x + ms.y + ms.z) > 0.0) {
+                        let fox = f32(ox);
+                        let dp  = smem_disp[ai].xyz;
+                        let wx  = max(0.0, 1.0 - abs(fox + dp.x));
+                        let wy  = max(0.0, 1.0 - abs(foy + dp.y));
+                        let wz  = max(0.0, 1.0 - abs(foz + dp.z));
+                        acc     = acc + ms * (wx * wy * wz);
+                    }
+                }
+            }
+        }
+        mass_out[cblas_brick_vox_idx(my_slot, lid.x, lid.y, lz)] = acc;
+    }
+}
+"
+      ])))
+)

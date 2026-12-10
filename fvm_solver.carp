@@ -1,0 +1,474 @@
+;; =============================================================================
+;; carp-fvm / fvm_solver.carp
+;; Conservative Scalar Diffusion & Cross-Scale Coupled Multiphase Matter FVM
+;;
+;; Key Property:
+;;   `FvmMatterCell` (`4 x u32`) does NOT carry temperature!
+;;   Solid & calm-liquid bricks fold losslessly via `CFVM_FOLD_BIT` even while
+;;   smooth thermal gradients conduct across an overlapping coarser Heat `BLAS`,
+;;   unfolding ONLY at the exact bricks where `T(world_pos)` crosses `T_melt`/`T_boil`!
+;; =============================================================================
+
+(deftemplate cfvm-enc-fold (Fn [Int Int] Uint32)
+  "uint32_t $NAME(int m, int is_liq)" "$DECL { return cfvm_encode_folded_matter((uint32_t)m, is_liq); }")
+
+(deftemplate cfvm-fold-liq? (Fn [Uint32] Bool)
+  "bool $NAME(uint32_t s)" "$DECL { return (s & CFVM_FOLD_LIQ_BIT) != 0u; }")
+
+(deftemplate cfvm-fold-mat (Fn [Uint32] Int)
+  "int $NAME(uint32_t s)" "$DECL { return (int)((s >> 16u) & 0xFFu); }")
+
+(deftemplate cfvm-sum-matter-c (Fn [(Ptr Uint32) Int (Ptr Uint32) (Ptr Uint32)] Long)
+  "long $NAME(uint32_t* dir, int nb, uint32_t* hdr, uint32_t* pw)"
+  "$DECL { return (long)cfvm_sum_matter_quanta(dir, nb, hdr, pw); }")
+
+(deftemplate cfvm-sum-scalar-c (Fn [(Ptr Uint32) Int (Ptr Uint32)] Long)
+  "long $NAME(uint32_t* dir, int nb, uint32_t* pw)"
+  "$DECL { return (long)cfvm_sum_scalar_quanta(dir, nb, pw); }")
+
+(deftemplate cfvm-exchange-c (Fn [(Ptr Uint32) (Ptr Uint32) Double (Ptr Uint32) Int (Ptr Int) (Ptr Int)] ())
+  "void $NAME(uint32_t* l, uint32_t* r, double g, uint32_t* mlut, int nm, int* ml, int* mr)"
+  "$DECL { cfvm_exchange_pair_c(l, r, g, mlut, nm, ml, mr); }")
+
+(deftemplate cfvm-react-c (Fn [(Ptr Uint32) Int Int (Ptr Uint32) Int (Ptr Int) Int (Ptr Int)] Int)
+  "int $NAME(uint32_t* c, int ht, int tdk, uint32_t* mlut, int nm, int* rlut, int nr, int* out_hd)"
+  "$DECL { int32_t hd = 0; int ch = cfvm_react_and_phase_cell_c(c, ht, (uint32_t)tdk, mlut, nm, (const int32_t*)rlut, nr, &hd); *out_hd = (int)hd; return ch; }")
+
+(deftype FvmCell [
+  sol-mat  Int
+  liq-mat  Int
+  gas-mat  Int
+  sol-fill Int
+  liq-fill Int
+  gas-fill Int
+])
+
+(defmodule FvmCell
+  (defn empty [] (FvmCell.init 0 0 0 0 0 0))
+
+  (defn pack-words [c]
+    (let [sm (if (> @(FvmCell.sol-fill c) 0) (Int.bit-and @(FvmCell.sol-mat c) 255) 0)
+          lm (if (> @(FvmCell.liq-fill c) 0) (Int.bit-and @(FvmCell.liq-mat c) 255) 0)
+          gm (if (> @(FvmCell.gas-fill c) 0) (Int.bit-and @(FvmCell.gas-mat c) 255) 0)
+          sf (Int.clamp 0 65535 @(FvmCell.sol-fill c))
+          lf (Int.clamp 0 (- 65535 sf) @(FvmCell.liq-fill c))
+          gf (Int.clamp 0 (- 65535 (+ sf lf)) @(FvmCell.gas-fill c))
+          w0 (cslab-i2u (Int.bit-or sm (Int.bit-or (Int.bit-shift-left lm 8) (Int.bit-shift-left gm 16))))
+          w1 (cslab-i2u (Int.bit-or sf (Int.bit-shift-left lf 16)))
+          w2 (cslab-i2u gf)
+          w3 (Uint32.from-long 0l)]
+      [w0 w1 w2 w3]))
+
+  (defn unpack-words [w0 w1 w2]
+    (let [iw0 (cslab-u2i w0)
+          iw1 (cslab-u2i w1)
+          iw2 (cslab-u2i w2)
+          sf  (Int.bit-and iw1 65535)
+          lf  (Int.bit-and (Int.bit-shift-right iw1 16) 65535)
+          gf  (Int.bit-and iw2 65535)
+          sm  (if (> sf 0) (Int.bit-and iw0 255) 0)
+          lm  (if (> lf 0) (Int.bit-and (Int.bit-shift-right iw0 8) 255) 0)
+          gm  (if (> gf 0) (Int.bit-and (Int.bit-shift-right iw0 16) 255) 0)]
+      (FvmCell.init sm lm gm sf lf gf)))
+)
+
+(defmodule FvmMatter
+  (defn- u32-z [] (Uint32.from-long 0l))
+  (defn- u32-f [] (Uint32.from-long 4294967295l))
+
+  ;; Exact 64-bit total mass quanta across all folded + unfolded bricks!
+  (defn total-quanta [blas ring-pool]
+    (cfvm-sum-matter-c
+      (cslab-arr-ptr (PyramidBlas64.dir blas))
+      (Array.length (PyramidBlas64.dir blas))
+      (cslab-arr-ptr (PyramidBlas64.headers blas))
+      (RingPool.raw-ptr ring-pool)))
+
+  ;; Stamp an entire `4x4x4` brick inline as lossless `FOLD_BIT` full solid or full liquid (`0` RingPool slots!)
+  (defn set-folded-brick! [blas ring-pool bx by bz mat-id is-liq?]
+    (let [payload30 (cblas-payload30 (cfvm-enc-fold mat-id (if is-liq? 1 0)))]
+      (PyramidBlas64.set-folded-brick! blas ring-pool bx by bz payload30)))
+
+  ;; Materialize a `FOLD_BIT` matter brick into `ring-pool` (preserving exact `65535` solid or liquid fill!)
+  (defn unfold-brick! [blas ring-pool bx by bz]
+    (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+          slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+          z    (u32-z)
+          ff   (u32-f)]
+      (if (Uint32.= slot z)
+        (PyramidBlas64.ensure-unfolded-brick! blas ring-pool bx by bz false)
+        (if (not (cblas-fold? slot))
+          (cblas-payload-int slot)
+          (let [is-l (cfvm-fold-liq? slot)
+                mid  (cfvm-fold-mat slot)
+                fc   (if is-l (FvmCell.init 0 mid 0 0 65535 0) (FvmCell.init mid 0 0 65535 0 0))
+                pw   (FvmCell.pack-words &fc)
+                pid  (RingPool.alloc! ring-pool)]
+            (if (= pid 0)
+              0
+              (do
+                (for [k 0 64]
+                  (for [w 0 4]
+                    (RingPool.write-word! ring-pool pid (+ (* k 4) w) @(Array.unsafe-nth &pw w))))
+                (let [hb (* pid 8)
+                      sm (if is-l z ff)]
+                  (do
+                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 0) ff)
+                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 1) ff)
+                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 2) sm)
+                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) sm)
+                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 4) ff)
+                    (Array.aset! (PyramidBlas64.headers blas) (+ hb 5) ff)))
+                (Array.aset! (PyramidBlas64.dir blas) bi (cslab-i2u pid))
+                pid)))))))
+
+  (defn get-cell [blas ring-pool vx vy vz]
+    (let [dm @(PyramidBlas64.dim blas)]
+      (if (or (< vx 0) (or (< vy 0) (or (< vz 0) (or (>= vx dm) (or (>= vy dm) (>= vz dm))))))
+        (FvmCell.empty)
+        (let [bi   (PyramidBlas64.brick-index blas (/ vx 4) (/ vy 4) (/ vz 4))
+              slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+          (if (Uint32.= slot (u32-z))
+            (FvmCell.empty)
+            (if (cblas-fold? slot)
+              (let [mid (cfvm-fold-mat slot)]
+                (if (cfvm-fold-liq? slot)
+                  (FvmCell.init 0 mid 0 0 65535 0)
+                  (FvmCell.init mid 0 0 65535 0 0)))
+              (let [w0 (PyramidBlas64.get-word blas ring-pool vx vy vz 0)
+                    w1 (PyramidBlas64.get-word blas ring-pool vx vy vz 1)
+                    w2 (PyramidBlas64.get-word blas ring-pool vx vy vz 2)]
+                (FvmCell.unpack-words w0 w1 w2))))))))
+
+  (defn set-cell! [blas ring-pool vx vy vz cell is-awake?]
+    (let [dm @(PyramidBlas64.dim blas)]
+      (when (and (>= vx 0) (and (>= vy 0) (and (>= vz 0) (and (< vx dm) (and (< vy dm) (< vz dm))))))
+        (let [bx   (/ vx 4) by (/ vy 4) bz (/ vz 4)
+              _    (unfold-brick! blas ring-pool bx by bz)
+              pw   (FvmCell.pack-words cell)
+              sol? (> @(FvmCell.sol-fill cell) 32768)]
+          (PyramidBlas64.set-words! blas ring-pool vx vy vz &pw sol? is-awake? false)))))
+
+  ;; Refresh `(occ, solid, awake)` bitmasks for unfolded brick `(bx, by, bz)` and fold if calm uniform full solid/liquid!
+  (defn refresh-or-fold-brick! [blas ring-pool bx by bz allow-fold?]
+    (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+          slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+          z    (u32-z)]
+      (when (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+        (let [pid  (cblas-payload-int slot)
+              olo  z ohi z slo z shi z
+              hb   (* pid 8)
+              alo  @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 4))
+              ahi  @(Array.unsafe-nth (PyramidBlas64.headers blas) (+ hb 5))
+              w0-0 (RingPool.read-word ring-pool pid 0)
+              w1-0 (RingPool.read-word ring-pool pid 1)
+              w2-0 (RingPool.read-word ring-pool pid 2)
+              c0   (FvmCell.unpack-words w0-0 w1-0 w2-0)
+              unif (and (= @(FvmCell.gas-fill &c0) 0)
+                        (or (= @(FvmCell.sol-fill &c0) 65535) (= @(FvmCell.liq-fill &c0) 65535)))]
+          (do
+            (for [k 0 64]
+              (let [w0  (RingPool.read-word ring-pool pid (+ (* k 4) 0))
+                    w1  (RingPool.read-word ring-pool pid (+ (* k 4) 1))
+                    w2  (RingPool.read-word ring-pool pid (+ (* k 4) 2))
+                    c   (FvmCell.unpack-words w0 w1 w2)
+                    any (> (+ @(FvmCell.sol-fill &c) (+ @(FvmCell.liq-fill &c) @(FvmCell.gas-fill &c))) 0)
+                    sol (> @(FvmCell.sol-fill &c) 32768)]
+                (do
+                  (when any
+                    (do (set! olo (cblas-set-lo olo k)) (set! ohi (cblas-set-hi ohi k))))
+                  (when sol
+                    (do (set! slo (cblas-set-lo slo k)) (set! shi (cblas-set-hi shi k))))
+                  (when (not (and (Uint32.= (Uint32.bit-and w0 (cslab-i2u 16777215))
+                                            (Uint32.bit-and w0-0 (cslab-i2u 16777215)))
+                             (and (Uint32.= w1 w1-0) (Uint32.= (Uint32.bit-and w2 (cslab-i2u 65535)) (u32-z)))))
+                    (set! unif false)))))
+            (if (and (Uint32.= olo z) (Uint32.= ohi z))
+              ;; Empty brick -> recycle slot!
+              (do
+                (cslab-zero! (cslab-arr-ptr (PyramidBlas64.headers blas)) hb 8)
+                (RingPool.free! ring-pool pid)
+                (Array.aset! (PyramidBlas64.dir blas) bi z))
+              (if (and allow-fold? (and unif (and (Uint32.= alo z) (Uint32.= ahi z))))
+                (let [is-l (= @(FvmCell.liq-fill &c0) 65535)
+                      mid  (if is-l @(FvmCell.liq-mat &c0) @(FvmCell.sol-mat &c0))]
+                  (set-folded-brick! blas ring-pool bx by bz mid is-l))
+                (do
+                  (Array.aset! (PyramidBlas64.headers blas) (+ hb 0) olo)
+                  (Array.aset! (PyramidBlas64.headers blas) (+ hb 1) ohi)
+                  (Array.aset! (PyramidBlas64.headers blas) (+ hb 2) slo)
+                  (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) shi)))))))))
+)
+
+(defmodule FvmScalar
+  (defn total-quanta [blas ring-pool]
+    (cfvm-sum-scalar-c
+      (cslab-arr-ptr (PyramidBlas64.dir blas))
+      (Array.length (PyramidBlas64.dir blas))
+      (RingPool.raw-ptr ring-pool)))
+)
+
+(defmodule FvmSolver
+  (defn- u32-z [] (Uint32.from-long 0l))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Conservative Matched-Pair Scalar Field Diffusion (`sum == const`, `Δ = 0`!)
+  ;;    Operates on any `1-word` `PyramidBlas64` (e.g. `64^3` Heat or Pressure BLAS).
+  ;; ---------------------------------------------------------------------------
+  (defn step-scalar-diffusion! [blas ring-pool cond-q8]
+    (let [dm   @(PyramidBlas64.dim blas)
+          bd   @(PyramidBlas64.bdim blas)
+          kq8  (Int.clamp 1 255 cond-q8)
+          axes [1 1 0 0 2 2]
+          pars [0 1 0 1 0 1]]
+      (do
+        (for [p 0 6]
+          (let [ax  @(Array.unsafe-nth &axes p)
+                par @(Array.unsafe-nth &pars p)
+                sx  (if (= ax 0) 1 0)
+                sy  (if (= ax 1) 1 0)
+                sz  (if (= ax 2) 1 0)]
+            (for [vz 0 (- dm sz)]
+              (for [vy 0 (- dm sy)]
+                (for [vx 0 (- dm sx)]
+                  (let [c-ax (if (= ax 0) vx (if (= ax 1) vy vz))]
+                    (when (= (Int.bit-and c-ax 1) par)
+                      (let [rx  (+ vx sx)
+                            ry  (+ vy sy)
+                            rz  (+ vz sz)
+                            vL  (cslab-u2i (PyramidBlas64.get-u32 blas ring-pool vx vy vz))
+                            vR  (cslab-u2i (PyramidBlas64.get-u32 blas ring-pool rx ry rz))
+                            dif (- vL vR)]
+                        (when (> (Int.abs dif) 4)
+                          (let [q (/ (* dif kq8) 512)]
+                            (when (/= q 0)
+                              (do
+                                (PyramidBlas64.set-u32! blas ring-pool vx vy vz (cslab-i2u (- vL q)) false false)
+                                (PyramidBlas64.set-u32! blas ring-pool rx ry rz (cslab-i2u (+ vR q)) false false)))))))))))))
+        ;; Re-fold any uniform equalized bricks back into inline `FOLD_BIT`!
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (ignore (PyramidBlas64.try-fold-or-free-brick! blas ring-pool bx by bz))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Conservative Matched-Pair Multiphase Matter FVM + Optional Cross-Scale Heat BLAS Coupling!
+  ;; ---------------------------------------------------------------------------
+  (defn step-coupled-matter! [tlas
+                              matter-inst matter-blas matter-pool
+                              has-heat? heat-inst heat-blas heat-pool ambient-dk
+                              mat-table rxn-table
+                              world-gravity]
+    (let [dm     @(PyramidBlas64.dim matter-blas)
+          bd     @(PyramidBlas64.bdim matter-blas)
+          g-loc  (TlasIndex.world-dir->local tlas matter-inst world-gravity)
+          mlut-p (cslab-arr-ptr (FvmMaterialTable.words mat-table))
+          nmats  @(FvmMaterialTable.count mat-table)
+          rlut-p (cblas-int-arr-ptr (FvmReactionTable.words rxn-table))
+          nrxns  @(FvmReactionTable.count rxn-table)
+          z      (u32-z)]
+      (do
+        ;; A. Smart Cross-Scale Thermal Check on `FOLD_BIT` Matter Bricks:
+        ;;    Solid rock bricks STAY FOLDED under sub-melting heat gradients (`T <= T_melt + 150`)
+        ;;    and unfold ONLY where `T(world_pos)` sampled from `heat-blas` crosses a phase threshold!
+        (when has-heat?
+          (for [bz 0 bd]
+            (for [by 0 bd]
+              (for [bx 0 bd]
+                (let [bi   (PyramidBlas64.brick-index matter-blas bx by bz)
+                      slot @(Array.unsafe-nth (PyramidBlas64.dir matter-blas) bi)]
+                  (when (cblas-fold? slot)
+                    (let [is-l  (cfvm-fold-liq? slot)
+                          mid   (cfvm-fold-mat slot)
+                          mcen  (Vector3.init (+ (Double.from-int (* bx 4)) 2.0)
+                                              (+ (Double.from-int (* by 4)) 2.0)
+                                              (+ (Double.from-int (* bz 4)) 2.0))
+                          hloc  (TlasIndex.map-voxel-between tlas matter-inst heat-inst &mcen)
+                          tsmp  (PyramidBlas64.sample-scalar-trilinear
+                                  heat-blas heat-pool
+                                  @(Vector3.x &hloc) @(Vector3.y &hloc) @(Vector3.z &hloc)
+                                  (Double.from-int ambient-dk))
+                          tdk   (Double.to-int tsmp)
+                          tmelt (FvmMaterialTable.t-melt-dk mat-table mid)
+                          tboil (FvmMaterialTable.t-boil-dk mat-table mid)
+                          flip? (if is-l
+                                  (or (< (+ tdk 150) tmelt) (> tdk (+ tboil 150)))
+                                  (> tdk (+ tmelt 150)))]
+                      (when flip?
+                        (ignore (FvmMatter.unfold-brick! matter-blas matter-pool bx by bz))))))))))
+
+        ;; B. Intra-Cell Phase Transitions & Data-Driven `FvmReactionTable` Chemistry (on unfolded bricks)
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [bi   (PyramidBlas64.brick-index matter-blas bx by bz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir matter-blas) bi)]
+                (when (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+                  (let [pid      (cblas-payload-int slot)
+                        raw-base (RingPool.raw-ptr matter-pool)
+                        p-off    (* pid 256)
+                        hdelta   0]
+                    (do
+                      (for [lz 0 4]
+                        (for [ly 0 4]
+                          (for [lx 0 4]
+                            (let [k    (cblas-child-bit lx ly lz)
+                                  vx   (+ (* bx 4) lx)
+                                  vy   (+ (* by 4) ly)
+                                  vz   (+ (* bz 4) lz)
+                                  tdk  (if has-heat?
+                                         (let [mp   (Vector3.init (+ (Double.from-int vx) 0.5)
+                                                                  (+ (Double.from-int vy) 0.5)
+                                                                  (+ (Double.from-int vz) 0.5))
+                                               hp   (TlasIndex.map-voxel-between tlas matter-inst heat-inst &mp)
+                                               ts   (PyramidBlas64.sample-scalar-trilinear
+                                                      heat-blas heat-pool
+                                                      @(Vector3.x &hp) @(Vector3.y &hp) @(Vector3.z &hp)
+                                                      (Double.from-int ambient-dk))]
+                                           (Double.to-int ts))
+                                         ambient-dk)
+                                  cell-w [(RingPool.read-word matter-pool pid (+ (* k 4) 0))
+                                          (RingPool.read-word matter-pool pid (+ (* k 4) 1))
+                                          (RingPool.read-word matter-pool pid (+ (* k 4) 2))
+                                          (RingPool.read-word matter-pool pid (+ (* k 4) 3))]
+                                  hd     0
+                                  ch     (cfvm-react-c (cslab-arr-ptr &cell-w)
+                                                       (if has-heat? 1 0) tdk
+                                                       mlut-p nmats rlut-p nrxns
+                                                       (Pointer.address &hd))]
+                              (do
+                                (ignore raw-base)
+                                (ignore p-off)
+                                (when (> ch 0)
+                                  (do
+                                    (for [w 0 4]
+                                      (RingPool.write-word! matter-pool pid (+ (* k 4) w) @(Array.unsafe-nth &cell-w w)))
+                                    (set! hdelta (+ hdelta hd)))))))))
+                      ;; Feed exothermic / latent reaction heat back into the coupled coarser Heat BLAS!
+                      (when (and has-heat? (/= hdelta 0))
+                        (let [mcen (Vector3.init (+ (Double.from-int (* bx 4)) 2.0)
+                                                 (+ (Double.from-int (* by 4)) 2.0)
+                                                 (+ (Double.from-int (* bz 4)) 2.0))
+                              hp   (TlasIndex.map-voxel-between tlas matter-inst heat-inst &mcen)
+                              hx   (Int.clamp 0 (- @(PyramidBlas64.dim heat-blas) 1) (Double.to-int (Double.floor @(Vector3.x &hp))))
+                              hy   (Int.clamp 0 (- @(PyramidBlas64.dim heat-blas) 1) (Double.to-int (Double.floor @(Vector3.y &hp))))
+                              hz   (Int.clamp 0 (- @(PyramidBlas64.dim heat-blas) 1) (Double.to-int (Double.floor @(Vector3.z &hp))))
+                              oldh (cslab-u2i (PyramidBlas64.get-u32 heat-blas heat-pool hx hy hz))
+                              base (if (= oldh 0) ambient-dk oldh)
+                              newh (Int.clamp 100 65000 (+ base (/ hdelta 16)))]
+                          (PyramidBlas64.set-u32! heat-blas heat-pool hx hy hz (cslab-i2u newh) false true)))
+                      (FvmMatter.refresh-or-fold-brick! matter-blas matter-pool bx by bz false))))))))
+
+        ;; C. 6 Disjoint Matched-Pair Conservative FVM Passes `(axis ∈ {Y, X, Z}, parity ∈ {0, 1})`
+        (let [axes [1 1 0 0 2 2]
+              pars [0 1 0 1 0 1]]
+          (for [p 0 6]
+            (let [ax    @(Array.unsafe-nth &axes p)
+                  par   @(Array.unsafe-nth &pars p)
+                  sx    (if (= ax 0) 1 0)
+                  sy    (if (= ax 1) 1 0)
+                  sz    (if (= ax 2) 1 0)
+                  g-dir (if (= ax 0) @(Vector3.x &g-loc) (if (= ax 1) @(Vector3.y &g-loc) @(Vector3.z &g-loc)))]
+              (for [vz 0 (- dm sz)]
+                (for [vy 0 (- dm sy)]
+                  (for [vx 0 (- dm sx)]
+                    (let [c-ax (if (= ax 0) vx (if (= ax 1) vy vz))]
+                      (when (= (Int.bit-and c-ax 1) par)
+                        (let [rx  (+ vx sx) ry (+ vy sy) rz (+ vz sz)
+                              bxL (/ vx 4)  byL (/ vy 4) bzL (/ vz 4)
+                              bxR (/ rx 4)  byR (/ ry 4) bzR (/ rz 4)
+                              sL  @(Array.unsafe-nth (PyramidBlas64.dir matter-blas) (PyramidBlas64.brick-index matter-blas bxL byL bzL))
+                              sR  @(Array.unsafe-nth (PyramidBlas64.dir matter-blas) (PyramidBlas64.brick-index matter-blas bxR byR bzR))
+                              ;; Skip Vacuum-Vacuum and FoldedSolid-FoldedSolid pairs in O(1)!
+                              both-empty? (and (Uint32.= sL z) (Uint32.= sR z))
+                              both-fsol?  (and (cblas-fold? sL) (and (cblas-fold? sR)
+                                               (and (not (cfvm-fold-liq? sL)) (not (cfvm-fold-liq? sR)))))]
+                          (when (and (not both-empty?) (not both-fsol?))
+                            ;; Only unfold a neighbor if the active side actually holds mobile fluid/gas!
+                            (let [cL (FvmMatter.get-cell matter-blas matter-pool vx vy vz)
+                                  cR (FvmMatter.get-cell matter-blas matter-pool rx ry rz)
+                                  mob? (> (+ @(FvmCell.liq-fill &cL)
+                                             (+ @(FvmCell.gas-fill &cL)
+                                                (+ @(FvmCell.liq-fill &cR) @(FvmCell.gas-fill &cR)))) 0)]
+                              (when mob?
+                                (let [pidL (FvmMatter.unfold-brick! matter-blas matter-pool bxL byL bzL)
+                                      pidR (if (and (= bxL bxR) (and (= byL byR) (= bzL bzR)))
+                                             pidL
+                                             (FvmMatter.unfold-brick! matter-blas matter-pool bxR byR bzR))]
+                                  (when (and (> pidL 0) (> pidR 0))
+                                    (let [kL  (cblas-child-bit vx vy vz)
+                                          kR  (cblas-child-bit rx ry rz)
+                                          wL  [(RingPool.read-word matter-pool pidL (+ (* kL 4) 0))
+                                               (RingPool.read-word matter-pool pidL (+ (* kL 4) 1))
+                                               (RingPool.read-word matter-pool pidL (+ (* kL 4) 2))
+                                               (RingPool.read-word matter-pool pidL (+ (* kL 4) 3))]
+                                          wR  [(RingPool.read-word matter-pool pidR (+ (* kR 4) 0))
+                                               (RingPool.read-word matter-pool pidR (+ (* kR 4) 1))
+                                               (RingPool.read-word matter-pool pidR (+ (* kR 4) 2))
+                                               (RingPool.read-word matter-pool pidR (+ (* kR 4) 3))]
+                                          mL  0
+                                          mR  0]
+                                      (do
+                                        (cfvm-exchange-c (cslab-arr-ptr &wL) (cslab-arr-ptr &wR)
+                                                         g-dir mlut-p nmats
+                                                         (Pointer.address &mL) (Pointer.address &mR))
+                                        (for [w 0 4]
+                                          (do
+                                            (RingPool.write-word! matter-pool pidL (+ (* kL 4) w) @(Array.unsafe-nth &wL w))
+                                            (RingPool.write-word! matter-pool pidR (+ (* kR 4) w) @(Array.unsafe-nth &wR w))))
+                                        (let [hbL  (* pidL 8)
+                                              hbR  (* pidR 8)
+                                              anyL (not (and (Uint32.= @(Array.unsafe-nth &wL 1) z)
+                                                             (Uint32.= (Uint32.bit-and @(Array.unsafe-nth &wL 2) (cslab-i2u 65535)) z)))
+                                              anyR (not (and (Uint32.= @(Array.unsafe-nth &wR 1) z)
+                                                             (Uint32.= (Uint32.bit-and @(Array.unsafe-nth &wR 2) (cslab-i2u 65535)) z)))
+                                              oloL @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbL 0))
+                                              ohiL @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbL 1))
+                                              oloR @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbR 0))
+                                              ohiR @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbR 1))]
+                                          (do
+                                            (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbL 0)
+                                              (if anyL (cblas-set-lo oloL kL) (cblas-clr-lo oloL kL)))
+                                            (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbL 1)
+                                              (if anyL (cblas-set-hi ohiL kL) (cblas-clr-hi ohiL kL)))
+                                            ;; Re-read hbR occ in case pidR == pidL!
+                                            (let [oloR2 @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbR 0))
+                                                  ohiR2 @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbR 1))]
+                                              (do
+                                                (ignore oloR) (ignore ohiR)
+                                                (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbR 0)
+                                                  (if anyR (cblas-set-lo oloR2 kR) (cblas-clr-lo oloR2 kR)))
+                                                (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbR 1)
+                                                  (if anyR (cblas-set-hi ohiR2 kR) (cblas-clr-hi ohiR2 kR)))))
+                                            (when (> mL 0)
+                                              (do
+                                                (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbL 4)
+                                                  (cblas-set-lo @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbL 4)) kL))
+                                                (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbL 5)
+                                                  (cblas-set-hi @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbL 5)) kL))))
+                                            (when (> mR 0)
+                                              (do
+                                                (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbR 4)
+                                                  (cblas-set-lo @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbR 4)) kR))
+                                                (Array.aset! (PyramidBlas64.headers matter-blas) (+ hbR 5)
+                                                  (cblas-set-hi @(Array.unsafe-nth (PyramidBlas64.headers matter-blas) (+ hbR 5)) kR)))))))))))))))))))))
+
+        ;; D. Post-Step Header Refresh & Automatic `FOLD_BIT` Re-Folding of Calm Uniform Bricks!
+        (for [bz 0 bd]
+          (for [by 0 bd]
+            (for [bx 0 bd]
+              (let [bi   (PyramidBlas64.brick-index matter-blas bx by bz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir matter-blas) bi)]
+                (when (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+                  (let [pid (cblas-payload-int slot)
+                        hb  (* pid 8)]
+                    (do
+                      ;; Clear transient awake bits prior to fold check if no motion happened this step
+                      (FvmMatter.refresh-or-fold-brick! matter-blas matter-pool bx by bz true)
+                      ;; Decay awake mask for next step
+                      (when (and (not (Uint32.= @(Array.unsafe-nth (PyramidBlas64.dir matter-blas) bi) z))
+                                 (not (cblas-fold? @(Array.unsafe-nth (PyramidBlas64.dir matter-blas) bi))))
+                        (do
+                          (Array.aset! (PyramidBlas64.headers matter-blas) (+ hb 4) z)
+                          (Array.aset! (PyramidBlas64.headers matter-blas) (+ hb 5) z))))))))))))))
+)
