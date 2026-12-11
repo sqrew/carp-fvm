@@ -37,13 +37,43 @@
   "void $NAME(uint8_t* p, double cx, double cy, double cz, double r, double dtk)"
   "$DECL { cfvm_ale_heat_sphere((CfvmAleState*)p, (float)cx, (float)cy, (float)cz, (float)r, (float)dtk); }")
 
+(deftemplate cfvm-ale-shockwave-c (Fn [(Ptr Byte) Double Double Double Double Double Double] Int)
+  "int $NAME(uint8_t* p, double cx, double cy, double cz, double r, double drho, double rvel)"
+  "$DECL { return cfvm_ale_shockwave_pulse((CfvmAleState*)p, (float)cx, (float)cy, (float)cz, (float)r, (float)drho, (float)rvel); }")
+
+(deftemplate cfvm-ale-max-ac-dev-c (Fn [(Ptr Byte)] Double)
+  "double $NAME(uint8_t* p)"
+  "$DECL { return (double)cfvm_ale_max_acoustic_dev((const CfvmAleState*)p); }")
+
+(deftemplate cfvm-ale-lbm-bricks-c (Fn [(Ptr Byte)] Int)
+  "int $NAME(uint8_t* p)"
+  "$DECL { return ((const CfvmAleState*)p)->active_lbm_bricks; }")
+
+(deftemplate cfvm-ale-fvm-bricks-c (Fn [(Ptr Byte)] Int)
+  "int $NAME(uint8_t* p)"
+  "$DECL { return ((const CfvmAleState*)p)->active_fvm_bricks; }")
+
 (deftemplate cfvm-ale-add-vel-c (Fn [(Ptr Byte) Double Double Double] ())
   "void $NAME(uint8_t* p, double dux, double duy, double duz)"
   "$DECL { cfvm_ale_add_velocity((CfvmAleState*)p, (float)dux, (float)duy, (float)duz); }")
 
+(deftemplate cfvm-ale-extract-mean-vel-c (Fn [(Ptr Byte) (Ptr Double)] ())
+  "void $NAME(uint8_t* p, double* out_u)"
+  "$DECL {
+      float u3[3] = {0.0f, 0.0f, 0.0f};
+      cfvm_ale_extract_mean_velocity((CfvmAleState*)p, u3);
+      out_u[0] = (double)u3[0];
+      out_u[1] = (double)u3[1];
+      out_u[2] = (double)u3[2];
+  }")
+
 (deftemplate cfvm-ale-step-c (Fn [(Ptr Byte) Double Double Double Double Double (Ptr Int)] ())
   "void $NAME(uint8_t* p, double dt, double gx, double gy, double gz, double st, int* out_sh)"
   "$DECL { cfvm_ale_step((CfvmAleState*)p, (float)dt, (float)gx, (float)gy, (float)gz, (float)st, out_sh); }")
+
+(deftemplate cfvm-ale-adapt-scale-c (Fn [(Ptr Byte) Double] Double)
+  "double $NAME(uint8_t* p, double cur_vs)"
+  "$DECL { return cfvm_ale_adapt_scale((CfvmAleState*)p, cur_vs); }")
 
 (deftemplate cfvm-ale-touch-c (Fn [(Ptr Byte) Double Double Double Double
                                    (Ptr Byte) Double Double Double Double Double] Int)
@@ -66,6 +96,26 @@
 (deftemplate cfvm-ale-packed-vox-c (Fn [(Ptr Byte) Int Int Int] Uint32)
   "uint32_t $NAME(uint8_t* p, int x, int y, int z)"
   "$DECL { return cfvm_ale_packed_voxel((const CfvmAleState*)p, x, y, z); }")
+
+(deftemplate cfvm-ale-calm-ready-c (Fn [(Ptr Byte)] Int)
+  "int $NAME(uint8_t* p)"
+  "$DECL { return cfvm_ale_calm_ready_for_sleep((const CfvmAleState*)p); }")
+
+(deftemplate cfvm-ale-freeze-sleep-c (Fn [(Ptr Byte)] ())
+  "void $NAME(uint8_t* p)"
+  "$DECL { cfvm_ale_freeze_for_sleep((CfvmAleState*)p); }")
+
+(deftemplate cfvm-ale-pack-zslab-c (Fn [(Ptr Byte) (Ptr Int) (Ptr Uint32)] Int)
+  "int $NAME(uint8_t* p, int* out_z2, uint32_t* dst)"
+  "$DECL { return cfvm_ale_pack_gpu_zslab((const CfvmAleState*)p, &out_z2[0], &out_z2[1], dst); }")
+
+(deftemplate cfvm-ale-brick-summary-c (Fn [(Ptr Byte) Int Int Int (Ptr Uint32) (Ptr Uint32)] Int)
+  "int $NAME(uint8_t* p, int bx, int by, int bz, uint32_t* out5, uint32_t* proxy64)"
+  "$DECL { return cfvm_ale_brick_halo_summary((const CfvmAleState*)p, bx, by, bz, out5, proxy64); }")
+
+(deftemplate cfvm-write-pool-slot64-c (Fn [(Ptr Uint32) Int (Ptr Uint32)] ())
+  "void $NAME(uint32_t* pool_raw, int pid, uint32_t* src64)"
+  "$DECL { if (pool_raw && pid > 0 && src64) memcpy(pool_raw + (size_t)pid * 64u, src64, 256u); }")
 
 (deftemplate cfvm-ale-stats-c (Fn [(Ptr Byte) (Ptr Double) (Ptr Int)] ())
   "void $NAME(uint8_t* p, double* out_f, int* out_b)"
@@ -148,10 +198,35 @@
       (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
       cx cy cz rad-cells delta-temp-k))
 
+  ;; Detonate a radial `D3Q19` acoustic overpressure (`drho`) & kinetic momentum (`radial-vel`) shockwave!
+  (defn shockwave-pulse! [g cx cy cz rad-cells drho radial-vel]
+    (cfvm-ale-shockwave-c
+      (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+      cx cy cz rad-cells drho radial-vel))
+
+  (defn max-acoustic-deviation [g]
+    (cfvm-ale-max-ac-dev-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))))
+
+  (defn active-lbm-bricks [g]
+    (cfvm-ale-lbm-bricks-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))))
+
+  (defn active-fvm-bricks [g]
+    (cfvm-ale-fvm-bricks-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))))
+
   (defn add-velocity! [g dv-cells]
     (cfvm-ale-add-vel-c
       (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
       @(Vector3.x dv-cells) @(Vector3.y dv-cells) @(Vector3.z dv-cells)))
+
+  (defn extract-mean-velocity! [g]
+    (let [u3 [0.0 0.0 0.0]]
+      (do
+        (cfvm-ale-extract-mean-vel-c
+          (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+          (cblas-dbl-arr-ptr &u3))
+        (Vector3.init @(Array.unsafe-nth &u3 0)
+                      @(Array.unsafe-nth &u3 1)
+                      @(Array.unsafe-nth &u3 2)))))
 
   ;; Returns `[min_x, min_y, min_z, max_x, max_y, max_z]` of occupied `[0..31]` fluid cells
   (defn occupied-bounds [g]
@@ -175,6 +250,11 @@
         (Vector3.init (Double.from-int @(Array.unsafe-nth &sh 0))
                       (Double.from-int @(Array.unsafe-nth &sh 1))
                       (Double.from-int @(Array.unsafe-nth &sh 2))))))
+
+  ;; Smoothly expand `cur-vs -> cur-vs * 1.28` (`0.000%` physical volume drift, `0.000` world pop)
+  ;; whenever a wide splash spans `>= 24` cells so it never molds into a square `32^3` box!
+  (defn adapt-scale! [g cur-vs]
+    (cfvm-ale-adapt-scale-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g)) cur-vs))
 
   (defn total-mass [g]
     (let [st (Array.replicate 10 &0.0)
@@ -306,4 +386,114 @@
                   (for [by by0 (+ by1 1)]
                     (for [bx bx0 (+ bx1 1)]
                       (ignore (PyramidBlas64.try-fold-or-free-brick! blas ring-pool bx by bz))))))))))))
+
+  ;; Wakefulness predicate: true when a grounded puddle has low CoM drift, low RMS speed, calm D3Q19 acoustics,
+  ;; ambient temperature, and zero active steam/boiling/crust reactions.
+  (defn calm-ready-for-sleep? [g]
+    (/= (cfvm-ale-calm-ready-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))) 0))
+
+  ;; Zero residual internal micro-creep `(u,v,w) -> 0` and `rho_ac -> 1.0` when putting a calm puddle to sleep!
+  (defn freeze-for-sleep! [g]
+    (cfvm-ale-freeze-sleep-c (cfvm-byte-arr-ptr (FvmAleGrid.mem g))))
+
+  ;; Pack ONLY the active Z-slab (`occ_min.z - 3 .. occ_max.z + 3`) as `f16x2` `vec4<u32>` cells into `out-slab-u32`,
+  ;; writing `[z0, zcount]` into `out-z2` and returning the `u32` word count (`zcount * 4096`).
+  (defn pack-gpu-zslab! [g out-z2 out-slab-u32]
+    (let [z32 [0 0]
+          z0u (Uint32.from-long 0l)]
+      (do
+        (when (< (Array.length out-slab-u32) 131072)
+          (while (< (Array.length out-slab-u32) 131072)
+            (Array.push-back! out-slab-u32 z0u)))
+        (let [nw (cfvm-ale-pack-zslab-c
+                   (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+                   (cblas-int-arr-ptr &z32)
+                   (cslab-arr-ptr out-slab-u32))]
+          (do
+            (while (> (Array.length out-z2) 0) (ignore (Array.pop-back! out-z2)))
+            (Array.push-back! out-z2 @(Array.unsafe-nth &z32 0))
+            (Array.push-back! out-z2 @(Array.unsafe-nth &z32 1))
+            nw)))))
+
+  ;; Bind non-empty + 1-cell-halo `4x4x4` bricks of `g` to `RingPool` slots on `blas` WITHOUT running CPU 27-tap B-splines
+  ;; or dirtying the `9.44 MB` CPU `RingPool` upload! Appends `4 x u32` `ActiveBrickGPU` descriptors
+  ;; `(parcel_slot, bx|(by<<8)|(bz<<16), ring_pool_pid, brick_mode)` to `out-active-u32` and returns `topo-changed?`.
+  (defn bind-active-bricks-gpu! [g blas ring-pool parcel-gpu-slot out-active-u32]
+    (let [ptr      (cfvm-byte-arr-ptr (FvmAleGrid.mem g))
+          z        (Uint32.from-long 0l)
+          info5    (Array.replicate 5 &z)
+          proxy64  (Array.replicate 64 &z)
+          pool-raw (RingPool.raw-ptr ring-pool)
+          changed? false]
+      (do
+        (for [bz 0 8]
+          (for [by 0 8]
+            (for [bx 0 8]
+              (let [pbx  (+ bx 4)
+                    pby  (+ by 4)
+                    pbz  (+ bz 4)
+                    bi   (PyramidBlas64.brick-index blas pbx pby pbz)
+                    slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)
+                    act  (cfvm-ale-brick-summary-c ptr bx by bz (cslab-arr-ptr &info5) (cslab-arr-ptr &proxy64))]
+                (if (= act 0)
+                  (when (not (Uint32.= slot z))
+                    (do
+                      (if (cblas-fold? slot)
+                        (do
+                          (Array.aset! (PyramidBlas64.dir blas) bi z)
+                          (set! changed? true))
+                        (let [pid (cblas-payload-int slot)
+                              hb  (* pid 8)]
+                          (do
+                            (cslab-zero! (cslab-arr-ptr (PyramidBlas64.headers blas)) hb 8)
+                            (when (PyramidBlas64.try-fold-or-free-brick! blas ring-pool pbx pby pbz)
+                              (set! changed? true)))))))
+                  (let [was-unfolded (and (not (Uint32.= slot z)) (not (cblas-fold? slot)))
+                        pid          (if was-unfolded
+                                       (cblas-payload-int slot)
+                                       (PyramidBlas64.ensure-unfolded-brick! blas ring-pool pbx pby pbz true))]
+                    (when (> pid 0)
+                      (let [hb    (* pid 8)
+                            bmode @(Array.unsafe-nth &info5 0)
+                            olo   @(Array.unsafe-nth &info5 1)
+                            ohi   @(Array.unsafe-nth &info5 2)
+                            slo   @(Array.unsafe-nth &info5 3)
+                            shi   @(Array.unsafe-nth &info5 4)
+                            bxyz  (+ bx (+ (* by 256) (* bz 65536)))]
+                        (do
+                          (when (not was-unfolded)
+                            (set! changed? true))
+                          ;; Lightweight 1-tap CPU proxy keeps `PyramidBlas64.raycast-local` wand hits exact on CPU!
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 0) olo)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 1) ohi)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 2) slo)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 3) shi)
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 4) (if (Uint32.= bmode (Uint32.from-long 2l)) olo z))
+                          (Array.aset! (PyramidBlas64.headers blas) (+ hb 5) (if (Uint32.= bmode (Uint32.from-long 2l)) ohi z))
+                          (cfvm-write-pool-slot64-c pool-raw pid (cslab-arr-ptr &proxy64))
+                          (Array.push-back! out-active-u32 (cslab-i2u parcel-gpu-slot))
+                          (Array.push-back! out-active-u32 (cslab-i2u bxyz))
+                          (Array.push-back! out-active-u32 (cslab-i2u pid))
+                          (Array.push-back! out-active-u32 bmode))))))))))
+        (when changed?
+          ;; Refresh `s1-occ` cleanly if any folded brick was cleared directly
+          (let [s1d @(PyramidBlas64.s1-dim blas)]
+            (when (> s1d 0)
+              (do
+                (cslab-zero! (cslab-arr-ptr (PyramidBlas64.s1-occ blas)) 0 (Array.length (PyramidBlas64.s1-occ blas)))
+                (for [bz 0 16]
+                  (for [by 0 16]
+                    (for [bx 0 16]
+                      (let [bi   (PyramidBlas64.brick-index blas bx by bz)
+                            slot @(Array.unsafe-nth (PyramidBlas64.dir blas) bi)]
+                        (when (not (Uint32.= slot z))
+                          (let [s1x (/ bx 4) s1y (/ by 4) s1z (/ bz 4)
+                                s1i (+ (* (+ (* s1z s1d) s1y) s1d) s1x)
+                                bit (cblas-child-bit bx by bz)
+                                lo  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (* s1i 2))
+                                hi  @(Array.unsafe-nth (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1))]
+                            (do
+                              (Array.aset! (PyramidBlas64.s1-occ blas) (* s1i 2)       (cblas-set-lo lo bit))
+                              (Array.aset! (PyramidBlas64.s1-occ blas) (+ (* s1i 2) 1) (cblas-set-hi hi bit)))))))))))))
+        changed?)))
 )
